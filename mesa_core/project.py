@@ -34,6 +34,8 @@ from pathlib import Path
 
 from mesa_core.model import Entity, Metric, View
 from mesa_core.annotations import is_annotation_line, parse_annotations
+from mesa_core.naming import entity_of_raw_model, entity_of_wide_model, norm
+from mesa_core.validate.system_keys import parse_system_keys
 
 try:
     import yaml
@@ -281,12 +283,39 @@ def _parse_wide_join_type(wide_yml_path: Path, entity_name: str) -> str:
 # ── Layer loaders ────────────────────────────────────────────────────────────
 
 def _load_entities(models_dir: Path, warehouse: str, errors: list[str]) -> list[Entity]:
+    """Load every raw entity, in either on-disk layout.
+
+    Two layouts exist in the product and both have to work (SPEC_117 D-6):
+
+      * ``raw_layer/<Entity>/<Entity>Raw.sql`` — one subfolder per entity.
+        This is what mesa-core's own quickstart uses.
+      * ``raw_layer/raw_<entity>.sql`` — flat files, no subfolders. This is
+        what all four zoos use, and before S1A the loader found zero entities
+        in any of them, so ``mesa evaluate`` proved nothing about the tooling.
+
+    The entity name for a flat file comes from the ``<Entity>_Metrics`` folder
+    whose ``norm()`` matches, falling back to title-case of the stem. That
+    fallback matters: a project can have a raw with no metrics yet.
+    """
     entities: list[Entity] = []
     raw_dir = models_dir / "raw_layer"
     if not raw_dir.is_dir():
         errors.append(f"raw_layer/ not found under {models_dir}")
         return entities
 
+    # Flat layout: raw_*.sql sitting directly in raw_layer/.
+    flat_files = sorted(p for p in raw_dir.glob("*.sql") if p.is_file())
+    if flat_files:
+        metric_entities = _metric_entity_names(models_dir)
+        for sql_file in flat_files:
+            entity_name = _entity_name_for_flat_raw(sql_file.stem, metric_entities)
+            entity = _build_entity(
+                models_dir, raw_dir, sql_file, entity_name, warehouse, errors)
+            if entity is not None:
+                entities.append(entity)
+        return entities
+
+    # Subfolder layout: raw_layer/<Entity>/<Entity>Raw.sql.
     for sub in sorted(raw_dir.iterdir()):
         if not sub.is_dir():
             continue
@@ -295,35 +324,74 @@ def _load_entities(models_dir: Path, warehouse: str, errors: list[str]) -> list[
         if not sql_files:
             errors.append(f"raw_layer/{sub.name}/ has no .sql definition file")
             continue
-        sql_file = sql_files[0]
-        try:
-            sql = sql_file.read_text()
-        except OSError as exc:
-            errors.append(f"cannot read {sql_file}: {exc}")
-            continue
-
-        entity_name = sub.name
-        header = _parse_doctrine_header(sql)
-        source_name, base_table_name = _first_source_ref(sql)
-
-        identity_tests, identity_description = _parse_raw_identity_tests(raw_dir / "_raw.yml", entity_name)
-        wide_join_type = _parse_wide_join_type(models_dir / "wide_layer" / "_wide.yml", entity_name)
-
-        entities.append(Entity(
-            entity_name=entity_name,
-            base_table_name=base_table_name,
-            source_name=source_name,
-            warehouse=warehouse,
-            identity_column="ID",
-            definition_sql=sql,
-            grain_description=header.get("grain"),
-            grain_columns=None,
-            uniqueness=None,
-            identity_tests=identity_tests,
-            identity_description=identity_description,
-            wide_join_type=wide_join_type,
-        ))
+        entity = _build_entity(
+            models_dir, raw_dir, sql_files[0], sub.name, warehouse, errors)
+        if entity is not None:
+            entities.append(entity)
     return entities
+
+
+def _metric_entity_names(models_dir: Path) -> dict[str, str]:
+    """``norm(entity) -> entity`` for every ``<Entity>_Metrics`` folder.
+
+    Used to recover the real casing of an entity from a flat raw file name:
+    ``raw_lineitem.sql`` should resolve to ``LineItem``, not ``Lineitem``.
+    """
+    out: dict[str, str] = {}
+    metric_dir = models_dir / "metric_layer"
+    if not metric_dir.is_dir():
+        return out
+    for sub in sorted(metric_dir.iterdir()):
+        if sub.is_dir() and sub.name.endswith("_Metrics"):
+            entity = sub.name[: -len("_Metrics")]
+            out[norm(entity)] = entity
+    return out
+
+
+def _entity_name_for_flat_raw(stem: str, metric_entities: dict[str, str]) -> str:
+    """Recover an entity name from a flat raw file's stem.
+
+    ``raw_lineitem`` -> ``LineItem`` when a ``LineItem_Metrics`` folder exists,
+    otherwise ``Lineitem``. The metric folder is the authority because it is
+    where the author wrote the casing down.
+    """
+    entity = entity_of_raw_model(stem) or norm(stem)
+    return metric_entities.get(entity, entity[:1].upper() + entity[1:])
+
+
+def _build_entity(models_dir: Path, raw_dir: Path, sql_file: Path,
+                  entity_name: str, warehouse: str,
+                  errors: list[str]) -> Entity | None:
+    """Read one raw file and build its Entity. None when the file can't be read."""
+    try:
+        sql = sql_file.read_text()
+    except OSError as exc:
+        errors.append(f"cannot read {sql_file}: {exc}")
+        return None
+
+    header = _parse_doctrine_header(sql)
+    source_name, base_table_name = _first_source_ref(sql)
+
+    identity_tests, identity_description = _parse_raw_identity_tests(
+        raw_dir / "_raw.yml", entity_name)
+    wide_join_type = _parse_wide_join_type(
+        models_dir / "wide_layer" / "_wide.yml", entity_name)
+
+    return Entity(
+        entity_name=entity_name,
+        base_table_name=base_table_name,
+        source_name=source_name,
+        warehouse=warehouse,
+        identity_column="ID",
+        definition_sql=sql,
+        grain_description=header.get("grain"),
+        grain_columns=None,
+        uniqueness=None,
+        identity_tests=identity_tests,
+        identity_description=identity_description,
+        wide_join_type=wide_join_type,
+        system_keys=parse_system_keys(sql),
+    )
 
 
 def _load_metrics(models_dir: Path, errors: list[str]) -> list[Metric]:
@@ -383,15 +451,18 @@ def _load_views(models_dir: Path, errors: list[str]) -> list[View]:
             errors.append(f"cannot read {sql_file}: {exc}")
             continue
 
-        # Infer the entity from {{ ref('<Entity>Wide') }}.
+        # Infer the entity from the wide model it reads. Both naming styles
+        # have to work: `{{ ref('CustomerWide') }}` and `{{ ref('wide_customer') }}`.
+        # Before S1A only the suffix style was recognised, so every view in the
+        # zoos loaded with an empty entity name.
         entity_name = ""
         for m in _REF_RE.finditer(sql):
             ref = m.group(1)
-            if ref.endswith("Wide"):
-                entity_name = ref[: -len("Wide")]
-                break
-            if ref.endswith("WideTable"):
-                entity_name = ref[: -len("WideTable")]
+            resolved = entity_of_wide_model(ref)
+            if resolved:
+                # Prefer the author's casing when a metric folder declares it.
+                entity_name = _metric_entity_names(models_dir).get(
+                    resolved, ref[:1].upper() + resolved[1:])
                 break
 
         views.append(View(
@@ -403,17 +474,39 @@ def _load_views(models_dir: Path, errors: list[str]) -> list[View]:
 
 
 def _load_sources(models_dir: Path, errors: list[str]) -> dict:
+    """Load declared sources from ``sources/*.yml`` and from ``models/*.yml``.
+
+    SPEC_117 S1A: the zoos declare their sources in ``models/_tpch_sources.yml``
+    — a dbt convention — not in a ``sources/`` subfolder. Reading only the
+    subfolder meant every ``source('tpch', ...)`` in every zoo came back as
+    undeclared, which is a false failure on a healthy project.
+
+    Both locations are read. A source declared in both is not an error; the
+    later file wins, which matches dbt's own last-definition-wins behaviour.
+    """
     sources: dict = {}
-    src_dir = models_dir / "sources"
-    if not src_dir.is_dir():
-        errors.append(f"sources/ not found under {models_dir}")
-        return sources
-
     if not _YAML_AVAILABLE:
-        errors.append("pyyaml not available — sources/ not parsed")
+        errors.append("pyyaml not available — sources not parsed")
         return sources
 
-    for yml_file in sorted(src_dir.glob("*.yml")):
+    yml_files: list[Path] = []
+    src_dir = models_dir / "sources"
+    if src_dir.is_dir():
+        yml_files.extend(sorted(src_dir.glob("*.yml")))
+    # dbt convention: source declarations sit beside the models.
+    yml_files.extend(sorted(models_dir.glob("*.yml")))
+    # A project may point at a subdirectory of models/ (the zoos keep their
+    # MESA models in models/mesa/ and declare sources one level up, in
+    # models/_tpch_sources.yml). Look there too rather than reporting a
+    # healthy project as having undeclared sources.
+    if models_dir.parent != models_dir:
+        yml_files.extend(sorted(models_dir.parent.glob("*.yml")))
+
+    if not yml_files:
+        errors.append(f"no source declarations found under {models_dir}")
+        return sources
+
+    for yml_file in yml_files:
         try:
             doc = yaml.safe_load(yml_file.read_text()) or {}
         except Exception as exc:

@@ -49,6 +49,11 @@ class Entity:
     # (the safer default — never silently drops a row that lacks one metric).
     # Entity-config-driven: read from the entity's yml sidecar, not hardcoded.
     wide_join_type: str = "LEFT"
+    # SPEC_117 S1A: the system keys this raw carries inside `SystemIds`.
+    # Additive and defaulted, same pattern as `wide_join_type` — every existing
+    # caller keeps working. Read by METRIC-003, which needs to know whether a
+    # terminal join's key is present on *both* sides.
+    system_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

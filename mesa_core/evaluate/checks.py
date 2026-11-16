@@ -31,6 +31,7 @@ import re
 from typing import Callable
 
 from mesa_core.evaluate.framework import CheckResult
+from mesa_core.naming import norm, snake
 from mesa_core.project import Project
 
 
@@ -93,13 +94,31 @@ def _strip_for_security(sql: str) -> str:
 
 
 def _known_ref_names(project: Project) -> set[str]:
-    """Every ref() target that can resolve: <Entity>Raw, metric names, and
-    <Entity>Wide / <Entity>WideTable."""
+    """Every ref() target that can resolve, in either naming style.
+
+    SPEC_117 S1A: this used to add only ``<Entity>Raw`` / ``<Entity>Wide``, so
+    every ``ref('raw_customer')`` in the zoos came back as a broken ref — ten
+    of them on the DuckDB zoo alone. The zoos name their models with a prefix,
+    and a check that can't see that reports a healthy project as broken.
+
+    Both styles are registered for every entity, plus the combiner, because a
+    project may mix them and a ref() is resolved by name, not by layer. The
+    prefix form is registered twice — ``raw_line_item`` and ``raw_lineitem`` —
+    because the entity is spelled ``LineItem`` in the metric folder and
+    ``lineitem`` in the raw file, and a ref() has to match whichever the author
+    wrote.
+    """
     names: set[str] = set()
     for e in project.entities:
-        names.add(f"{e.entity_name}Raw")
-        names.add(f"{e.entity_name}Wide")
-        names.add(f"{e.entity_name}WideTable")
+        ent = e.entity_name
+        s = snake(ent)
+        names.add(f"{ent}Raw")
+        names.add(f"{ent}Wide")
+        names.add(f"{ent}WideTable")
+        names.add(f"{snake(ent)}_metrics")
+        for stem in {s, norm(ent)}:
+            names.add(f"raw_{stem}")
+            names.add(f"wide_{stem}")
     for m in project.metrics:
         names.add(m.metric_name)
     for v in project.views:
@@ -196,6 +215,11 @@ def check_tier_crossing(project: Project) -> list[CheckResult]:
     link STRUCTs, but a metric reaching another entity's raw directly is a
     signal the relationship wasn't declared at the Raw Layer first — worth
     surfacing, not worth blocking.
+
+    Scope note: this check inspects metrics and views only. It never inspects a
+    raw model, so it cannot see a raw-to-raw join — that is STRUCT-005 (SPEC_114,
+    not built). It also matches the ``<Entity>Raw`` suffix, so a project naming
+    its models ``raw_<entity>`` is invisible to it. Key on lineage, not names.
     """
     results: list[CheckResult] = []
     violations: list[str] = []
