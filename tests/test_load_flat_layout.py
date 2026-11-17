@@ -191,3 +191,43 @@ class TestEntityWithoutMetrics:
 
         project = load_project(tmp_path)
         assert [e.entity_name for e in project.entities] == ["Gamma"]
+
+    def test_view_entity_fallback_uses_the_resolved_name(self, tmp_path: Path):
+        """Regression: `ref('wide_gamma')` with no metric folder gave `Wamma`.
+
+        The fallback title-cased the raw ref string instead of the resolved
+        entity, so the first character of `wide_` survived. A view whose entity
+        is wrong is worse than one with no entity — it silently attaches to a
+        name nothing else uses.
+        """
+        models = tmp_path / "models"
+        (models / "raw_layer").mkdir(parents=True)
+        (models / "metric_layer").mkdir(parents=True)
+        (models / "view_layer").mkdir(parents=True)
+        (models / "wide_layer").mkdir(parents=True)
+        (models / "raw_layer" / "raw_gamma.sql").write_text(RAW_ALPHA)
+        (models / "view_layer" / "v_gamma_bi.sql").write_text(
+            "SELECT G.ID AS GammaID\nFROM {{ ref('wide_gamma') }} AS G\n")
+        (tmp_path / "dbt_project.yml").write_text(
+            "name: 'demo'\nversion: '1.0.0'\nconfig-version: 2\n"
+            "model-paths: [\"models\"]\n")
+
+        project = load_project(tmp_path)
+        assert [v.entity_name for v in project.views] == ["Gamma"]
+
+    def test_view_entity_fallback_for_suffix_style(self, tmp_path: Path):
+        """The same fallback for `ref('GammaWide')`."""
+        models = tmp_path / "models"
+        (models / "raw_layer").mkdir(parents=True)
+        (models / "metric_layer").mkdir(parents=True)
+        (models / "view_layer").mkdir(parents=True)
+        (models / "wide_layer").mkdir(parents=True)
+        (models / "raw_layer" / "raw_gamma.sql").write_text(RAW_ALPHA)
+        (models / "view_layer" / "v_gamma_bi.sql").write_text(
+            "SELECT G.ID AS GammaID\nFROM {{ ref('GammaWide') }} AS G\n")
+        (tmp_path / "dbt_project.yml").write_text(
+            "name: 'demo'\nversion: '1.0.0'\nconfig-version: 2\n"
+            "model-paths: [\"models\"]\n")
+
+        project = load_project(tmp_path)
+        assert [v.entity_name for v in project.views] == ["Gamma"]

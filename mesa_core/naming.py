@@ -62,6 +62,27 @@ def snake(name: str) -> str:
     return "".join(out)
 
 
+def _camel_suffix(name: str, suffix: str) -> str | None:
+    """Strip ``suffix`` from ``name`` only when it sits on a CamelCase boundary.
+
+    This is the guard that stops a bare suffix test from eating ordinary words.
+    ``OrderRaw`` ends with ``Raw`` and the character before it is a lowercase
+    letter, so the boundary is real and the entity is ``Order``. ``Withdraw``
+    also ends with ``raw``, but the ``r`` is lowercase — there is no boundary,
+    and treating it as an entity called ``Withd`` is nonsense.
+
+    The rule: the suffix must start with an uppercase letter and be preceded by
+    a lowercase letter or a digit. That is the CamelCase convention every model
+    in the product follows.
+    """
+    if not name.endswith(suffix) or len(name) <= len(suffix):
+        return None
+    before = name[-len(suffix) - 1]
+    if not (before.islower() or before.isdigit()):
+        return None
+    return name[: -len(suffix)]
+
+
 def entity_of_raw_model(name: str) -> str | None:
     """Resolve a raw model name to its entity, or None if it isn't a raw.
 
@@ -70,6 +91,9 @@ def entity_of_raw_model(name: str) -> str | None:
         OrderRaw   -> order      (suffix style, mesa-core quickstart)
         raw_order  -> order      (prefix style, all four zoos)
         order_raw  -> order      (suffix with separator)
+
+    The bare ``Raw`` suffix only matches on a CamelCase boundary, so
+    ``Withdraw`` is not an entity called ``Withd``. See :func:`_camel_suffix`.
 
     Returns the *normalised* entity name. Callers that need to display it
     should keep the original model name; this is for matching.
@@ -81,8 +105,9 @@ def entity_of_raw_model(name: str) -> str | None:
         return norm(name[4:])
     if low.endswith("_raw"):
         return norm(name[:-4])
-    if low.endswith("raw") and len(name) > 3:
-        return norm(name[:-3])
+    stripped = _camel_suffix(name, "Raw")
+    if stripped:
+        return norm(stripped)
     return None
 
 
@@ -93,18 +118,23 @@ def entity_of_wide_model(name: str) -> str | None:
         CustomerWideTable  -> customer
         wide_customer      -> customer
         customer_wide      -> customer
+
+    The bare ``Wide`` suffix only matches on a CamelCase boundary, so
+    ``Worldwide`` is not an entity called ``World``.
     """
     if not name:
         return None
     low = name.lower()
     if low.startswith("wide_"):
         return norm(name[5:])
-    if low.endswith("widetable"):
-        return norm(name[:-9])
     if low.endswith("_wide"):
         return norm(name[:-5])
-    if low.endswith("wide") and len(name) > 4:
-        return norm(name[:-4])
+    stripped = _camel_suffix(name, "WideTable")
+    if stripped:
+        return norm(stripped)
+    stripped = _camel_suffix(name, "Wide")
+    if stripped:
+        return norm(stripped)
     return None
 
 

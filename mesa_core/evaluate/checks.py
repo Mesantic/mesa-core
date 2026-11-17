@@ -31,7 +31,7 @@ import re
 from typing import Callable
 
 from mesa_core.evaluate.framework import CheckResult
-from mesa_core.naming import norm, snake
+from mesa_core.naming import entity_of_raw_model, entity_of_wide_model, norm, snake
 from mesa_core.project import Project
 
 
@@ -115,8 +115,11 @@ def _known_ref_names(project: Project) -> set[str]:
         names.add(f"{ent}Raw")
         names.add(f"{ent}Wide")
         names.add(f"{ent}WideTable")
-        names.add(f"{snake(ent)}_metrics")
+        # The combiner is named from the entity's snake form, and the entity
+        # may be spelled `LineItem` while the model is `lineitem_metrics`.
+        # Register both, or a metric that refs the combiner reads as broken.
         for stem in {s, norm(ent)}:
+            names.add(f"{stem}_metrics")
             names.add(f"raw_{stem}")
             names.add(f"wide_{stem}")
     for m in project.metrics:
@@ -218,24 +221,25 @@ def check_tier_crossing(project: Project) -> list[CheckResult]:
 
     Scope note: this check inspects metrics and views only. It never inspects a
     raw model, so it cannot see a raw-to-raw join — that is STRUCT-005 (SPEC_114,
-    not built). It also matches the ``<Entity>Raw`` suffix, so a project naming
-    its models ``raw_<entity>`` is invisible to it. Key on lineage, not names.
+    not built). It resolves model names through ``naming``, so both the
+    ``<Entity>Raw`` and ``raw_<entity>`` conventions are seen. Key on lineage,
+    not names.
     """
     results: list[CheckResult] = []
     violations: list[str] = []
 
     for v in project.views:
         for ref in _all_refs(v.definition_sql or ""):
-            if ref.endswith("Raw"):
+            if entity_of_raw_model(ref):
                 violations.append(f"view {v.view_name} reads {ref} (raw) directly")
     for m in project.metrics:
         for ref in _all_refs(m.definition_sql or ""):
-            if ref.endswith("Raw"):
-                base = ref[: -len("Raw")]
-                if base != m.entity_name:
+            raw_entity = entity_of_raw_model(ref)
+            if raw_entity:
+                if raw_entity != norm(m.entity_name):
                     violations.append(
                         f"metric {m.metric_name} ({m.entity_name}) reads {ref}")
-            elif ref.endswith("Wide") or ref.endswith("WideTable"):
+            elif entity_of_wide_model(ref):
                 violations.append(f"metric {m.metric_name} reads {ref} (wide layer)")
 
     if not violations:

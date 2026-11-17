@@ -456,13 +456,16 @@ def _load_views(models_dir: Path, errors: list[str]) -> list[View]:
         # Before S1A only the suffix style was recognised, so every view in the
         # zoos loaded with an empty entity name.
         entity_name = ""
+        metric_entities = _metric_entity_names(models_dir)
         for m in _REF_RE.finditer(sql):
             ref = m.group(1)
             resolved = entity_of_wide_model(ref)
             if resolved:
                 # Prefer the author's casing when a metric folder declares it.
-                entity_name = _metric_entity_names(models_dir).get(
-                    resolved, ref[:1].upper() + resolved[1:])
+                # The fallback title-cases the RESOLVED entity, not the ref —
+                # using the ref here produced `Wamma` for `wide_gamma`.
+                entity_name = metric_entities.get(
+                    resolved, resolved[:1].upper() + resolved[1:])
                 break
 
         views.append(View(

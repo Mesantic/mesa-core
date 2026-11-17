@@ -120,3 +120,36 @@ class TestNameCollision:
         assert entity_of_raw_model("raw_order") != entity_of_raw_model("raw_customer")
         # Both raws carry a `CustomerKey`; that fact lives in the SQL, not here.
         assert entity_of_raw_model("raw_order") == "order"
+
+
+class TestBareSuffixDoesNotEatOrdinaryWords:
+    """A bare `Raw`/`Wide` suffix must sit on a CamelCase boundary.
+
+    Without this guard, `Withdraw` resolves to an entity called `Withd` and
+    `Worldwide` to one called `World`. That is the name-suffix matching the
+    spec bans, and it would make a check fire on a model that has nothing to do
+    with the raw layer.
+    """
+
+    @pytest.mark.parametrize("word", [
+        "draw", "Draw", "Withdraw", "Overdraw", "Throw", "raw", "Raw",
+    ])
+    def test_words_ending_in_raw_are_not_raws(self, word):
+        assert entity_of_raw_model(word) is None
+
+    @pytest.mark.parametrize("word", [
+        "statewide", "Statewide", "Worldwide", "wide", "Wide",
+    ])
+    def test_words_ending_in_wide_are_not_wides(self, word):
+        assert entity_of_wide_model(word) is None
+
+    def test_real_camel_suffixes_still_resolve(self):
+        """The guard must not break the case it exists to support."""
+        assert entity_of_raw_model("OrderRaw") == "order"
+        assert entity_of_raw_model("LineItemRaw") == "lineitem"
+        assert entity_of_wide_model("CustomerWide") == "customer"
+        assert entity_of_wide_model("CustomerWideTable") == "customer"
+
+    def test_digit_before_suffix_is_a_boundary(self):
+        """`Region2Raw` is a legitimate model name."""
+        assert entity_of_raw_model("Region2Raw") == "region2"
