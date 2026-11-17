@@ -57,6 +57,17 @@ class Finding:
     location: str = ""
 
 
+class RawEntityBoundaryError(ValueError):
+    """A raw model resolves another entity, or hashes a value that isn't its
+    own ID (SPEC_114 STRUCT-005 / STRUCT-008).
+
+    Raised by ``compile_entity`` before any SQL is emitted, so a boundary break
+    can never reach ``target/``. The message names the offending entity, the
+    finding code, and the recovery — carry the system key, join at the point of
+    need.
+    """
+
+
 @dataclass
 class ValidateResult:
     findings: list[Finding] = field(default_factory=list)
@@ -71,8 +82,38 @@ def metrics_for_entity(project: Project, entity: Entity) -> list[Metric]:
 
 
 def compile_entity(entity: Entity, metrics: list[Metric], warehouse: str):
-    """Thin wrapper over the refit compiler's compile_entity."""
+    """Thin wrapper over the refit compiler's compile_entity.
+
+    Gates on the raw-layer entity boundary first (SPEC_114 STRUCT-005/008): a
+    raw model that resolves another entity, or that hashes a value other than
+    its own ID, fails here rather than compiling into SQL that costs the
+    rebuild every night. The check is cheap (regex over the authored SQL) and
+    runs before any SQL is emitted, so a violation never reaches target/.
+    """
     from mesa_core.compiler.query_compiler import compile_entity as _compile
+    from mesa_core.validate.mesa_verifier import (
+        CODE_CROSS_ENTITY_JOIN,
+        CODE_FOREIGN_HASH,
+        verify_raw_contract,
+    )
+
+    vr = verify_raw_contract(
+        entity.definition_sql or "",
+        identity_column=entity.identity_column,
+        entity_name=entity.entity_name,
+    )
+    boundary = [
+        f for f in vr.findings
+        if f.code in (CODE_CROSS_ENTITY_JOIN, CODE_FOREIGN_HASH)
+    ]
+    if boundary:
+        detail = "\n".join(
+            f"  [{f.code}] {f.message}\n    -> {f.suggestion}" for f in boundary
+        )
+        raise RawEntityBoundaryError(
+            f"Entity '{entity.entity_name}' breaks the raw-layer entity boundary:\n"
+            f"{detail}"
+        )
 
     return _compile(entity, metrics, warehouse)
 
@@ -221,7 +262,11 @@ def validate(project: Project) -> ValidateResult:
                 ),
                 location=f"{entity.entity_name}Raw.sql",
             ))
-        result = verify_raw_contract(sql, identity_column=entity.identity_column)
+        result = verify_raw_contract(
+            sql,
+            identity_column=entity.identity_column,
+            entity_name=entity.entity_name,
+        )
         for f in result.findings:
             if f.severity == "block":
                 findings.append(Finding(

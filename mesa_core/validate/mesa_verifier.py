@@ -42,6 +42,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Literal
 
+from mesa_core.naming import entity_of_raw_model
+
 
 # -- Finding taxonomy (SPEC_36 Part A) ---------------------------------------
 
@@ -56,6 +58,8 @@ CODE_HAS_AGGREGATE = "MESA_RAW_HAS_AGGREGATE"    # cross-row aggregation produce
 CODE_GRAIN_RISK = "MESA_RAW_GRAIN_RISK"          # a JOIN may change the grain (warn)
 CODE_BRONZE_NUDGE = "MESA_RAW_BRONZE_NUDGE"      # sourced from a bronze/gold layer (info)
 CODE_AUDIT_MISSING = "MESA_RAW_AUDIT_MISSING"    # no audit column detected (info)
+CODE_CROSS_ENTITY_JOIN = "MESA_RAW_CROSS_ENTITY_JOIN"  # raw resolves another entity (block)
+CODE_FOREIGN_HASH = "MESA_RAW_FOREIGN_HASH"      # raw hashes a value that isn't its own ID (block)
 
 
 @dataclass
@@ -313,15 +317,125 @@ def _has_audit_column(sql: str) -> bool:
     return bool(re.search(r"(?i)_loaded_at|current_timestamp\s*\(\s*\)", sql))
 
 
+# -- Entity-boundary checks (SPEC_114 STRUCT-005 / STRUCT-008) ----------------
+#
+# The rule: a raw model never resolves another entity at build time, and the
+# only hash in a raw model is its own ID. It carries the other entity's SYSTEM
+# KEY as-is and the join happens at the point of need (a metric's CTE, or a
+# view). Both checks are BLOCKING — a system key can always be carried, so
+# there is no case where a raw-to-raw join is the only option.
+
+# A table reference that is another MESA entity's raw model. Matches the two
+# naming conventions in use: ``<Entity>Raw`` and ``raw_<entity>``. Deliberately
+# NOT a bare ``ref()`` — a raw model may ref() its own generated wide or a
+# shared source macro; the finding is about resolving ANOTHER ENTITY.
+_OTHER_ENTITY_REF_RE = re.compile(
+    r"(?i)\b(?:from|join)\s+"
+    r"(?:\{\{\s*ref\(\s*['\"](?P<ref>[^'\"]+)['\"]\s*\)\s*\}\}"   # {{ ref('XRaw') }}
+    r"|`?(?P<path>[\w.$-]+)`?)"                                    # `db.schema.XRaw`
+)
+
+# A hash call whose result is aliased to something other than the identity
+# column. The alias is resolved by paren-balancing (see _find_foreign_hashes),
+# NOT by a lazy ``.*?`` — a lazy match stops at the first ``AS`` it sees, which
+# is ``AS STRING`` inside ``CAST(x AS STRING)``, and reports a phantom alias.
+_HASH_CALL_RE = re.compile(rf"(?i)(?P<expr>{_HASH_FUNC_PATTERN})")
+_AS_ALIAS_RE = re.compile(r"(?i)^\s*\)*\s*\bas\s+(?P<alias>[A-Za-z_][A-Za-z0-9_]*)\b")
+
+
+def _entity_name_from_model(model_name: str) -> str | None:
+    """``OrderRaw`` -> ``Order``; ``raw_order`` -> ``order``. None if neither.
+
+    Delegates to :mod:`mesa_core.naming` so there is one definition of what a
+    raw model name means. The local copy this replaced matched a bare ``Raw``
+    suffix, which also turned ``Withdraw`` into an entity called ``Withd``.
+    """
+    return entity_of_raw_model(model_name)
+
+
+def _find_cross_entity_joins(sql: str, own_entity: str | None) -> list[str]:
+    """Return the other-entity raw models this SQL reads, if any.
+
+    ``own_entity`` is the entity this model defines. A reference to its OWN raw
+    (a self-join, or a ref to its own generated wide) is not a finding. When
+    ``own_entity`` is None the caller doesn't know the entity name, so every
+    other-entity reference is reported.
+    """
+    hits: list[str] = []
+    for m in _OTHER_ENTITY_REF_RE.finditer(sql):
+        target = m.group("ref") or m.group("path") or ""
+        # Strip a warehouse path down to its last segment.
+        target = target.rsplit(".", 1)[-1].strip("`\"'")
+        other = _entity_name_from_model(target)
+        if other is None:
+            continue
+        if own_entity and other.lower() == own_entity.lower():
+            continue
+        if target not in hits:
+            hits.append(target)
+    return hits
+
+
+def _find_foreign_hashes(sql: str, identity_column: str) -> list[str]:
+    """Return aliases of hash calls that don't produce the identity column.
+
+    A raw model's only hash is its own ``ID``. A second hash is either a link
+    to another entity (carry the system key instead) or a child-row identity
+    inside a nested array. The caller decides severity; this returns the
+    aliases so the finding can name them.
+
+    The alias is found by walking the hash call's own parentheses to their
+    matching close, then reading the ``AS <alias>`` that follows. A regex
+    ``.*?AS`` cannot do this: it stops at ``AS STRING`` inside
+    ``CAST(x AS STRING)`` and reports a phantom alias.
+    """
+    foreign: list[str] = []
+    for m in _HASH_CALL_RE.finditer(sql):
+        # Position of the '(' that opens the hash call's argument list.
+        open_idx = sql.find("(", m.end() - 1)
+        if open_idx == -1:
+            continue
+        depth = 0
+        close_idx = -1
+        for i in range(open_idx, len(sql)):
+            ch = sql[i]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    close_idx = i
+                    break
+        if close_idx == -1:
+            continue
+        alias_m = _AS_ALIAS_RE.match(sql[close_idx + 1:])
+        if not alias_m:
+            continue
+        alias = alias_m.group("alias")
+        if alias.lower() == identity_column.lower():
+            continue
+        if alias not in foreign:
+            foreign.append(alias)
+    return foreign
+
+
 # -- Main entry point ---------------------------------------------------------
 
-def verify_raw_contract(sql: str, identity_column: str = "ID") -> VerificationResult:
+def verify_raw_contract(
+    sql: str,
+    identity_column: str = "ID",
+    entity_name: str | None = None,
+) -> VerificationResult:
     """
     Verify a table's defining SQL against the MESA raw-layer contract.
 
     Args:
         sql: The full SQL text (SELECT or CREATE TABLE AS SELECT).
         identity_column: The expected identity column name (default "ID").
+        entity_name: The entity this model defines, when known. Used to tell a
+            self-reference (not a finding) from a cross-entity reference (a
+            blocking finding). When None, every other-entity raw reference is
+            reported — the conservative direction.
 
     Returns:
         VerificationResult with:
@@ -398,6 +512,52 @@ def verify_raw_contract(sql: str, identity_column: str = "ID") -> VerificationRe
             ),
             corrected_snippet=(
                 f"TO_BASE64(SHA256(CAST(<source_key> AS STRING))) AS {identity_column}"
+            ),
+        ))
+
+    # -- Entity boundary (BLOCK) — SPEC_114 STRUCT-005 -------------------------
+    # A raw model never resolves another entity at build time. It carries that
+    # entity's system key as-is and the join happens at the point of need.
+    cross_entity = _find_cross_entity_joins(sql, entity_name)
+    if cross_entity:
+        findings.append(Finding(
+            code=CODE_CROSS_ENTITY_JOIN,
+            severity="block",
+            message=(
+                f"This raw model resolves another entity at build time "
+                f"({', '.join(cross_entity)}). A raw model carries the other "
+                f"entity's system key as-is and the join happens where it's "
+                f"needed — a metric's CTE, or a view."
+            ),
+            suggestion=(
+                "Carry the join key as a plain source column in the system-ID "
+                "STRUCT (never hashed), drop the join, and join on that key in "
+                "the metric or view that needs the other entity's columns. "
+                "Joining your OWN source tables is unlimited — this is only "
+                "about resolving a different entity."
+            ),
+        ))
+
+    # -- Foreign hash (BLOCK) — SPEC_114 STRUCT-008 ----------------------------
+    # The only hash in a raw model is its own ID. A second hash is either a link
+    # to another entity (carry the system key instead) or a child-row identity
+    # inside a nested array (legal, and the reason this is a separate finding
+    # from the cross-entity join rather than folded into it).
+    foreign_hashes = _find_foreign_hashes(sql, identity_column)
+    if foreign_hashes:
+        findings.append(Finding(
+            code=CODE_FOREIGN_HASH,
+            severity="block",
+            message=(
+                f"This raw model hashes a value that isn't its own "
+                f"'{identity_column}' ({', '.join(foreign_hashes)}). The only "
+                f"hash in a raw model is the entity's own identity."
+            ),
+            suggestion=(
+                "If the hash identifies another entity, carry that entity's "
+                "system key as-is instead and join on it at the point of need. "
+                "If it identifies this entity's own child rows inside a nested "
+                "array, keep it and record why in the doctrine header."
             ),
         ))
 

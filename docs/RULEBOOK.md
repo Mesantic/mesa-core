@@ -79,38 +79,56 @@ silently multiply rows and corrupt the grain. Collapse it (aggregate, or
 
 ---
 
-## 4. Link STRUCTs & entity isolation
+## 4. Entity isolation & system keys
 
-A relationship between entities is **declared once, at the Raw Layer**, as a link
-STRUCT — never as a join between two Raw Layer tables:
+A raw model never resolves another entity. A relationship is **carried at the Raw
+Layer as a key and joined where it's needed** — in a metric's CTE, or in a view.
+
+The key is the **system key**: the value as it already sits in this entity's own
+source (an account number, a policy number, a foreign key from the source system).
+It's carried as-is in the entity's system-ID STRUCT. It's never hashed. The only
+hash in a Raw Layer table is the entity's own `ID`.
 
 ```sql
-STRUCT(Person.ID) AS Person                          -- one link
-STRUCT(AccountManagerPerson.ID AS AccountManagerID,
-       ServiceAgentPerson.ID AS ServiceAgentID) AS Persons  -- many links
+STRUCT(OrderEvent.customer_number AS CustomerNumber,
+       OrderEvent.agent_number    AS AgentNumber) AS SystemIds   -- carried as-is, never hashed
 ```
 
-The linked entity carries *only* the hashed ID (hash-only doctrine): a Reference
-Carrier "holds an address, doesn't make the trip." The actual join happens at the
-View Layer, keyed on that declared ID.
+The wide layer carries `SystemIds` through no matter what. A metric may use a
+system key inside its join, but never in its two output columns. A view exposes one
+only when the consumer's tool needs it — to join back to source-system data, for
+example.
 
 This is why cross-entity reads get flagged on the scorecard: a metric reaching
-another entity's raw directly usually means the relationship was never declared as
-a link STRUCT first. Declare the link, then read through it.
+another entity's raw directly usually means the key was never carried at the Raw
+Layer first. Carry the key, then join where it's needed.
 
-**The exception:** the scorecard flags a second Raw Layer entity sitting in the
-terminal `FROM`/`JOIN` of a metric — not a second entity read anywhere in the file.
-A metric may pull a second entity into a `WITH` CTE, aggregate it down to the
-anchor entity's grain, and join that CTE onto the anchor using a key the two
-entities already share (a real FK, an account number, a policy number — not an
-invented join). The anchor's Raw Layer table stays the only thing in the terminal
-`FROM`; the second entity never appears outside its CTE. A production example of
-this shape (an AO Calc_Shared file, `AccountCalc/NumberOfSalesOpportunities`):
-aggregate `SalesOpportunity` to one row per `AccountId` in a CTE, then `LEFT JOIN`
-that onto `Account` on the real `AccountId` FK. That passes. Joining two
-entity-scoped CTEs that only line up because both filter on the same literal value
-— with no shared key — is not this pattern; that is the violation the rule exists
-to catch.
+**A raw model never joins or `ref()`s another entity's raw, and there is no
+exception.** A system key can always be carried, so the join can always happen
+later. Joining its *own* source tables is unlimited and expected — a real entity
+routinely joins 15+ sources, and source count is never a finding. The finding is
+*resolving another entity* at build time, for two reasons. It moves the
+relationship out of the carried key and into build SQL, where nobody reading the
+STRUCTs can see it. And it makes every rebuild pay that join's full scan whether or
+not anything downstream reads the columns it produced. Joined at the point of need,
+the cost lands only on the metric or view that uses it.
+
+Never hash another entity's key in a raw model. Carry it as-is; the join matches on
+the system key.
+
+**Metrics read a second entity only through a CTE.** The CTE filters or aggregates
+that entity's rows down to the anchor's grain, and the final select joins it to the
+anchor on a system key both entities carry. The anchor's Raw Layer table is the only
+thing in the terminal `FROM`; the second entity never appears outside its CTE. The
+filter belongs inside the CTE, not in the `ON` clause of a terminal join. The key
+comes from the second entity at the moment it's needed — it is not stored on the
+anchor, and it doesn't appear in the metric's output.
+
+A worked example of this shape: aggregate `SalesOpportunity` to one row per
+`AccountId` in a CTE, then `LEFT JOIN` that onto `Account` on the account's own
+system key. That passes. Joining two entity-scoped CTEs that only line up because
+both filter on the same literal value — with no shared key — is not this pattern;
+that is the violation the rule exists to catch.
 
 ---
 

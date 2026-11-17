@@ -67,7 +67,7 @@ def test_lesson4_vocabulary_present():
 
 
 def test_lesson5_reference_carrier_pattern():
-    """Lesson 5: demonstrates Reference Carrier (STRUCT link) vs raw cross-entity join."""
+    """Lesson 5: demonstrates carrying a system key vs a raw cross-entity join."""
     fixture_dir = Path(__file__).parent.parent / "mesa_core" / "learn" / "fixture"
     ctx = LessonContext(fixture_dir, Path("/tmp/mesa_test_l5"))
     ctx.pause = lambda msg="": None
@@ -81,9 +81,10 @@ def test_lesson5_reference_carrier_pattern():
     # Should show the WRONG way (cross-entity reach-across)
     assert "LEFT JOIN customer" in output.lower() or "messy" in output.lower()
     
-    # Should show the RIGHT way (Reference Carrier STRUCT)
-    assert "Reference Carrier" in output or "STRUCT" in output
-    assert "holds an address" in output.lower() or "doesn't make the trip" in output.lower()
+    # Should show the RIGHT way (carry the system key, never a second hash)
+    assert "SystemIds" in output or "system key" in output.lower()
+    assert "never hashes" in output.lower() or "only hash" in output.lower()
+    assert "point of need" in output.lower()
 
 
 def test_lesson5_preach_moment_recap():

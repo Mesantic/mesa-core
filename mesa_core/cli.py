@@ -259,7 +259,14 @@ def build(models_dir: str, check_only: bool) -> None:
         return
 
     target_dir = Path(models_dir).resolve().parent / "target"
-    result = _build.build(proj, target_dir=target_dir)
+    try:
+        result = _build.build(proj, target_dir=target_dir)
+    except _build.RawEntityBoundaryError as exc:
+        click.echo(click.style(str(exc), fg="red", bold=True), err=True)
+        click.echo(click.style(
+            "BUILD FAILED: raw-layer entity boundary. See MESA Rulebook, section 4.",
+            fg="red", bold=True), err=True)
+        sys.exit(1)
 
     for warning in result.type_inference_warnings:
         click.echo(click.style(warning, fg="yellow"), err=True)
@@ -327,7 +334,14 @@ def compile(entity: str, models_dir: str, warehouse: str, out) -> None:
         target_warehouse = target.warehouse
 
     metrics = _build.metrics_for_entity(proj, target)
-    result = _build.compile_entity(target, metrics, target_warehouse)
+    try:
+        result = _build.compile_entity(target, metrics, target_warehouse)
+    except _build.RawEntityBoundaryError as exc:
+        click.echo(click.style(str(exc), fg="red", bold=True), err=True)
+        click.echo(click.style(
+            "COMPILE FAILED: raw-layer entity boundary. See MESA Rulebook, section 4.",
+            fg="red", bold=True), err=True)
+        sys.exit(1)
 
     for warning in result.type_inference_warnings:
         click.echo(click.style(warning, fg="yellow"), err=True)
@@ -416,7 +430,11 @@ def validate(models_dir: str) -> None:
       - No SELECT *: explicit column lists required everywhere
       - Metric shape: exactly 2 columns (ID + metric value)
       - Wide Layer purity: no CASE, no WHERE, only STRUCT assembly
-      - Cross-entity joins: only via declared link STRUCTs
+      - Cross-entity joins: a raw model never resolves another entity at
+        build time. It carries that entity's system key as-is (never hashed)
+        and the join happens in a metric CTE or a view. Joining its own source
+        tables is unlimited. Rule: MESA Rulebook, section 4. The raw-model
+        check is SPEC_114 STRUCT-005 and is not yet built.
       - Metric naming conventions: IsActive, NumberOfOrders, etc.
 
     \b

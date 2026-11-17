@@ -7,8 +7,10 @@
 -- RAW ENTITY: Order
 -- Grain: one row per order transaction
 -- ID: hashed primary key — BASE64(SHA256('order-' || order_id))
--- Doctrine: Orders link to Customers via a Reference Carrier (Customer STRUCT).
---           The relationship is declared HERE, not ad-hoc joined downstream.
+-- Doctrine: Orders carry the Customer's SYSTEM KEY (customer_id) as-is. The
+--           relationship is declared HERE as a key, never as a join, and never
+--           as a second hash. The join to Customer happens at the point of
+--           need — a metric's CTE, or a view — on that key.
 
 {{ config(tags=['raw_order']) }}
 
@@ -16,13 +18,10 @@ SELECT
     base64(sha256('order-' || CAST(O.order_id AS VARCHAR))) AS ID,
     CAST(O.order_date AS DATE) AS OrderDate,
     O.amount AS Amount,
-    -- Reference Carrier: holds Customer's identity, declares the relationship
+    -- System keys: carried as-is, never hashed. This is the relationship.
     STRUCT(
-        base64(sha256(O.source_system || '-' || CAST(O.customer_id AS VARCHAR)))
-    ) AS Customer,
-    -- System STRUCT
-    STRUCT(
+        O.customer_id AS CustomerId,
         O.source_system AS SourceSystem,
         O.order_id AS SourceOrderID
-    ) AS Source
+    ) AS SystemIds
 FROM {{ source('tutorial', 'orders') }} AS O

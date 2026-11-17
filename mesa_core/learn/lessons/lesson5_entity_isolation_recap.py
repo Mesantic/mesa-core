@@ -56,12 +56,12 @@ LEFT JOIN customer AS C ON O.customer_id = C.id;
     
     ctx.pause()
     
-    # ─── THE CATCH: Reference Carrier pattern ────────────────────────────────
+    # ─── THE CATCH: system keys, not hashed links ────────────────────────────
     ctx.echo("")
     ctx.echo(ctx.style("THE CATCH:", fg="green", bold=True))
     ctx.echo("")
-    ctx.echo("MESA's entity isolation: you declare the relationship ONCE, at the raw")
-    ctx.echo("layer, using a Reference Carrier (link STRUCT). Look at OrderRaw.sql:")
+    ctx.echo("MESA's entity isolation: a relationship is carried as a KEY, at the raw")
+    ctx.echo("layer, and joined where it's needed. Look at OrderRaw.sql:")
     ctx.echo("")
     
     order_raw_snippet = """
@@ -69,22 +69,26 @@ SELECT
     base64(sha256('order-' || CAST(O.order_id AS VARCHAR))) AS ID,
     O.order_date AS OrderDate,
     O.amount AS Amount,
-    -- Reference Carrier: holds Customer's identity, declares the relationship
+    -- System keys: carried as-is, never hashed. This IS the relationship.
     STRUCT(
-        base64(sha256(O.source_system || '-' || CAST(O.customer_id AS VARCHAR)))
-    ) AS Customer
+        O.customer_id AS CustomerId,
+        O.source_system AS SourceSystem,
+        O.order_id AS SourceOrderID
+    ) AS SystemIds
 FROM orders AS O;
 """
     
-    ctx.echo(ctx.style("MESA way (Reference Carrier):", fg="yellow"))
+    ctx.echo(ctx.style("MESA way (carry the system key):", fg="yellow"))
     ctx.echo(order_raw_snippet)
     ctx.echo("")
-    ctx.echo("The STRUCT holds the Customer's ID — an address, not the trip. Order")
-    ctx.echo("never reaches into Customer's raw table. The relationship is declared")
-    ctx.echo("once, here, and the compiler enforces it. No ad-hoc cross-entity joins.")
+    ctx.echo("The STRUCT holds the Customer's system key — an address, not the trip.")
+    ctx.echo("Order never reaches into Customer's raw table, and it never hashes")
+    ctx.echo("Customer's key either. The only hash in a raw model is its own ID.")
     ctx.echo("")
-    ctx.echo("If you need customer NAME or REGION in a downstream view, you bring in")
-    ctx.echo("CustomerWide via the declared link — never by hand-joining raw tables.")
+    ctx.echo("If you need customer NAME or REGION, the join happens at the point of")
+    ctx.echo("need: a metric's CTE, or a view, on that system key. Never a raw-to-raw")
+    ctx.echo("join — that makes every rebuild pay the other entity's scan whether or")
+    ctx.echo("not anything downstream reads the columns it produced.")
     ctx.echo("")
     
     ctx.pause()
@@ -112,9 +116,10 @@ FROM orders AS O;
     ctx.echo("   structurally impossible.")
     ctx.echo("")
     
-    ctx.echo(ctx.style("3. Entity isolation / Reference Carrier", fg="yellow", bold=True))
-    ctx.echo("   Declare relationships once. A Reference Carrier holds an address, it")
-    ctx.echo("   doesn't make the trip. No ad-hoc cross-entity joins at the raw layer.")
+    ctx.echo(ctx.style("3. Entity isolation / system keys", fg="yellow", bold=True))
+    ctx.echo("   Carry the other entity's system key as-is. Never hash it, never join")
+    ctx.echo("   its raw table. The join happens at the point of need — a metric's CTE")
+    ctx.echo("   or a view — so the rebuild doesn't pay for a join nobody reads.")
     ctx.echo("")
     
     ctx.echo(ctx.style("4. Metric encapsulation", fg="yellow", bold=True))
