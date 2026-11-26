@@ -328,7 +328,7 @@ def compose_child_aggregate_metric(
 
     terminal = [
         "SELECT",
-        f"  {anchor_alias}.ID",
+        f"  {anchor_alias}.ID AS ID",
         f"  , {value} AS {metric_name}",
         f"FROM {_ref(anchor_model)} AS {anchor_alias}",
         f"LEFT JOIN {cte}",
@@ -400,7 +400,7 @@ def compose_filtered_flag_metric(
 
     terminal = [
         "SELECT",
-        f"  {anchor_alias}.ID",
+        f"  {anchor_alias}.ID AS ID",
         f"  , CASE WHEN {cte}.{related_key} IS NOT NULL THEN 1 ELSE 0 END "
         f"AS {metric_name}",
         f"FROM {_ref(anchor_model)} AS {anchor_alias}",
@@ -494,7 +494,7 @@ def compose_global_scalar_metric(
 
     terminal = [
         "SELECT",
-        f"  {anchor_alias}.ID",
+        f"  {anchor_alias}.ID AS ID",
         f"  , {value_expr} AS {metric_name}",
         f"FROM {_ref(anchor_model)} AS {anchor_alias}",
         f"LEFT JOIN {cte}",

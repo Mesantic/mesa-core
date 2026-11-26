@@ -1198,7 +1198,12 @@ class _WideShape:
 
 
 def _raw_columns_by_entity(project: Project) -> dict[str, set[str]]:
-    """``norm(entity) -> the column names its raw outputs``."""
+    """``norm(entity) -> the column names its raw outputs``.
+
+    Parses each raw once. This is called from the wide checks, and a project
+    with N wides and M raws would otherwise re-parse every raw N times — on the
+    CAO project (26 entities, 5 wides) that was 12 seconds per wide check.
+    """
     out: dict[str, set[str]] = {}
     for e in project.entities:
         cols = _declared_columns(e.definition_sql or "")
@@ -1207,11 +1212,15 @@ def _raw_columns_by_entity(project: Project) -> dict[str, set[str]]:
     return out
 
 
-def _wide_shape(project: Project, wide_name: str, sql: str) -> _WideShape:
+def _wide_shape(project: Project, wide_name: str, sql: str,
+                raw_cols: dict[str, set[str]] | None = None) -> _WideShape:
     """Read one wide model's terminal SELECT, expanding `alias.*` through raws.
 
     Never raises. Unparseable SQL comes back ``parsed=False`` and the checks
     report info "couldn't parse, not judged" — never a pass.
+
+    ``raw_cols`` is the pre-parsed ``norm(entity) -> columns`` map. Pass it when
+    shaping several wides so the raws are parsed once, not once per wide.
     """
     from mesa_core.validate.metric_shape import _substitute_jinja
 
@@ -1237,7 +1246,8 @@ def _wide_shape(project: Project, wide_name: str, sql: str) -> _WideShape:
         if resolved:
             alias_entity[(table.alias or table.name)] = resolved
 
-    raw_cols = _raw_columns_by_entity(project)
+    if raw_cols is None:
+        raw_cols = _raw_columns_by_entity(project)
     system_sources: list[str] = []
     output: list[str] = []
 
@@ -1269,7 +1279,9 @@ def _wide_shape(project: Project, wide_name: str, sql: str) -> _WideShape:
 
 
 def _wide_shapes(project: Project) -> list[tuple[str, _WideShape]]:
-    return [(name, _wide_shape(project, name, sql))
+    """Shape every wide, parsing the raws once for the whole pass."""
+    raw_cols = _raw_columns_by_entity(project)
+    return [(name, _wide_shape(project, name, sql, raw_cols))
             for name, sql in sorted((project.wide_sql or {}).items())]
 
 

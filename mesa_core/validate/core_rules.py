@@ -254,6 +254,87 @@ CORE_RULES: dict[str, dict] = {
         "bypassed_by_guided_authoring": True,
         "severity": "blocking",
     },
+
+    # ── SPEC_117 G3: the three V2 cross-entity rules ────────────────────────
+    #
+    # These are the rules a metric that reads a second entity has to satisfy.
+    # They are static and MIT, so the governance API imports them rather than
+    # re-implementing the check — CONTRIBUTING.md forbids forked validation
+    # logic, and two copies of "where does the second entity sit" drift.
+
+    "MESA-CORE-009": {
+        "name": "Cross-entity read — the anchor is the only terminal FROM",
+        "description": (
+            "When a metric reads a second entity, that entity appears only inside a WITH CTE. "
+            "The anchor's raw is the only thing in the terminal FROM/JOIN. A second entity in "
+            "the terminal FROM is the V1 shape: it resolves the other entity at build time, "
+            "pays for the join on every rebuild, and moves a declared relationship into build "
+            "SQL where nobody reading the STRUCTs can see it."
+        ),
+        "why_immutable": (
+            "The whole point of carrying a system key is that the join happens where it is "
+            "needed, not where the data is staged. A terminal join re-introduces the coupling "
+            "the raw boundary exists to remove, and it is invisible to every downstream reader."
+        ),
+        "detection": {
+            "type": "callable",  # checked in validate_metric_sql via metric_shape
+        },
+        "error_message": (
+            "A second entity appears in the terminal FROM/JOIN. Read it through a WITH CTE "
+            "that filters or aggregates it to the anchor's grain, then join on a system key "
+            "both entities carry. The anchor's raw is the only thing in the terminal FROM."
+        ),
+        "bypassed_by_guided_authoring": True,
+        "severity": "blocking",
+    },
+
+    "MESA-CORE-010": {
+        "name": "Cross-entity filter — inside the CTE, never in the terminal ON",
+        "description": (
+            "A filter on the second entity belongs inside its CTE. A filter in the terminal "
+            "ON clause silently turns the LEFT JOIN into a filter on the anchor: rows that "
+            "don't match are dropped from the result, not left with a NULL metric."
+        ),
+        "why_immutable": (
+            "A filter in the ON is the single most common way a LEFT JOIN becomes an INNER "
+            "JOIN by accident. The row count changes, the metric silently under-reports, and "
+            "nothing in the SQL says so."
+        ),
+        "detection": {
+            "type": "callable",
+        },
+        "error_message": (
+            "A filter sits in the terminal ON clause. Move it inside the CTE's WHERE. A filter "
+            "in the ON turns the LEFT JOIN into a filter on the anchor, so rows that don't "
+            "match are dropped instead of carrying a NULL metric."
+        ),
+        "bypassed_by_guided_authoring": True,
+        "severity": "blocking",
+    },
+
+    "MESA-CORE-011": {
+        "name": "No SystemIds path in the output columns",
+        "description": (
+            "A metric's output is exactly two columns: the anchor's identity and the metric "
+            "value. A SystemIds path in the output leaks the join key into the metric table, "
+            "where it becomes part of the contract and cannot be removed without breaking "
+            "consumers."
+        ),
+        "why_immutable": (
+            "The key is an implementation detail of the join. Exposing it makes it a public "
+            "column, and the next person to read the metric table has no way to tell it apart "
+            "from a business attribute."
+        ),
+        "detection": {
+            "type": "callable",
+        },
+        "error_message": (
+            "A SystemIds path appears in the output columns. The key belongs in the CTE and "
+            "the ON clause only. A metric's output is the anchor's identity and the value."
+        ),
+        "bypassed_by_guided_authoring": True,
+        "severity": "blocking",
+    },
 }
 
 
@@ -270,13 +351,17 @@ def validate_metric_sql(
     definition_sql: str,
     entity_name: str,
     identity_column: str,
+    dialect: str | None = None,
 ) -> list[CoreRuleViolation]:
     """
     Run all applicable core rules against a raw metric SQL definition.
     Returns a list of violations. Empty list = SQL is MESA-compliant.
 
-    Called on POST /v1/metrics (raw SQL path).
-    NOT called on POST /v1/metrics/guided — guided authoring is structurally safe by construction.
+    ``dialect`` is optional and only affects MESA-CORE-009/010/011, which parse
+    the SQL to find where a second entity sits. Omit it and the parser uses
+    DuckDB, which accepts the widest range of the shapes MESA emits. Pass the
+    entity's warehouse when you have it — a Snowflake ``::`` cast or a BigQuery
+    backtick path parses more reliably under its own dialect.
     """
     violations: list[CoreRuleViolation] = []
 
@@ -357,7 +442,75 @@ def validate_metric_sql(
             ),
         ))
 
+    # MESA-CORE-009/010/011: the V2 cross-entity rules (SPEC_117 G3)
+    violations.extend(_validate_cross_entity_shape(
+        definition_sql, entity_name, dialect))
+
     return violations
+
+
+def _validate_cross_entity_shape(
+    definition_sql: str,
+    entity_name: str,
+    dialect: str | None,
+) -> list[CoreRuleViolation]:
+    """MESA-CORE-009/010/011 — where the second entity sits, and what leaks.
+
+    Delegates to :func:`mesa_core.validate.metric_shape.analyze_metric_shape`,
+    which is the one parser that knows the difference between a terminal join
+    and a CTE. A regex cannot: both contain ``ref('raw_order')``.
+
+    Unparseable SQL produces no violations here. That is deliberate — the
+    scorecard reports "couldn't parse, not judged" at info, and a core rule
+    that blocks on SQL it couldn't read would block valid SQL the parser
+    doesn't understand yet. The parse failure is surfaced, just not as a block.
+    """
+    from mesa_core.validate.metric_shape import analyze_metric_shape
+
+    shape = analyze_metric_shape(
+        definition_sql,
+        entity_name,
+        dialect or "DuckDB",
+        (entity_name,),
+    )
+    if not shape.parsed:
+        return []
+
+    out: list[CoreRuleViolation] = []
+
+    if shape.other_entities_terminal or shape.other_entities_in_subqueries:
+        rule = CORE_RULES["MESA-CORE-009"]
+        found = ", ".join(
+            shape.other_entities_terminal + shape.other_entities_in_subqueries)
+        out.append(CoreRuleViolation(
+            rule_code="MESA-CORE-009",
+            rule_name=rule["name"],
+            error_message=f"{rule['error_message']} Found: {found}.",
+        ))
+
+    if shape.terminal_on_filters:
+        rule = CORE_RULES["MESA-CORE-010"]
+        out.append(CoreRuleViolation(
+            rule_code="MESA-CORE-010",
+            rule_name=rule["name"],
+            error_message=(
+                f"{rule['error_message']} Found: "
+                f"{'; '.join(shape.terminal_on_filters[:3])}."
+            ),
+        ))
+
+    if shape.system_ids_in_output:
+        rule = CORE_RULES["MESA-CORE-011"]
+        out.append(CoreRuleViolation(
+            rule_code="MESA-CORE-011",
+            rule_name=rule["name"],
+            error_message=(
+                f"{rule['error_message']} Found: "
+                f"{', '.join(shape.system_ids_in_output[:3])}."
+            ),
+        ))
+
+    return out
 
 
 # Allowed Jinja constructs in MESA definitions (CORE-008)
