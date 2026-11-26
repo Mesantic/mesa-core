@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mesa-core"
-version = "0.3.0"
+version = "0.3.1"
 description = "MESA Core — the free, MIT-licensed semantic compiler. Compile on-disk four-tier definitions (raw/metric/wide/view) into dialect-correct SQL with MESA's opinionated validation, locally, with no account and no database."
 readme = "README.md"
 license = { text = "MIT" }
@@ -49,3 +49,9 @@ Homepage = "https://github.com/Mesantic/mesa-core"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["mesa_core*"]
+
+# `mesa learn` reads its seed SQL and sample models from mesa_core/learn/fixture at
+# runtime. Those are data files, not Python modules, so without this entry a built
+# wheel installs the lessons but not the data they run against.
+[tool.setuptools.package-data]
+"mesa_core.learn" = ["fixture/**/*"]
