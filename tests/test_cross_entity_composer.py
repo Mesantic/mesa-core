@@ -311,7 +311,7 @@ class TestComposeGlobalScalar:
             metric_name="DaysSinceLastOrder",
             scalar_expr="MAX(Orders.OrderDate)",
             value_expr=("datediff('day', LastOrderByCustomer.DaysSinceLastOrder, "
-                        "AsOf.DaysSinceLastOrder)"),
+                        "AsOfValue.DaysSinceLastOrder)"),
             dialect=dialect,
             key_type="VARCHAR",
         )
@@ -319,13 +319,32 @@ class TestComposeGlobalScalar:
     def test_two_ctes_and_a_cross_join(self):
         out = self._compose_scalar()
         assert "WITH OrdersByCustomer AS (" in out
-        assert ", AsOf AS (" in out
-        assert "CROSS JOIN AsOf" in out
+        assert ", AsOfValue AS (" in out
+        assert "CROSS JOIN AsOfValue" in out
         assert "LEFT JOIN OrdersByCustomer" in out
+
+    def test_the_scalar_cte_is_not_named_asof(self):
+        """`ASOF` is a DuckDB keyword, so `WITH AsOf AS (...)` is a Parser Error.
+
+        SPEC_117's appendix spells it `AsOf`; that spelling does not run on the
+        engine the zoo gate uses.
+        """
+        out = self._compose_scalar()
+        assert "AsOf AS (" not in out
+        assert "AsOfValue AS (" in out
+
+    def test_a_reserved_scalar_cte_name_raises(self):
+        with pytest.raises(ValueError, match="reserved word"):
+            compose_global_scalar_metric(
+                anchor_model="raw_customer", related_model="raw_order",
+                anchor_alias="Customer", related_alias="Orders",
+                anchor_key="CustomerKey", related_key="CustomerKey",
+                metric_name="X", scalar_expr="MAX(x)", value_expr="y",
+                dialect="DuckDB", scalar_cte_name="AsOf")
     def test_the_scalar_cte_has_no_group_by(self):
         """No key and no GROUP BY is what makes it a scalar CTE (METRIC-005)."""
         out = self._compose_scalar()
-        asof = out.split(", AsOf AS (", 1)[1].split(")\nSELECT", 1)[0]
+        asof = out.split(", AsOfValue AS (", 1)[1].split(")\nSELECT", 1)[0]
         assert "GROUP BY" not in asof
 
     def test_scalar_passes_the_shape_checks(self):

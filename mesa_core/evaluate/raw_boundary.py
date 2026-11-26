@@ -110,12 +110,40 @@ def _unparsed(check_id: str, entity: str | None, metric: str,
 
 
 def _shape_for(project: Project, metric, dialect: str) -> MetricShape:
-    return analyze_metric_shape(
+    """The parsed shape of one metric, cached per project.
+
+    Five checks each need every metric's shape, and `analyze_metric_shape` runs
+    sqlglot over the whole SQL. Without a cache that is five full parses of the
+    project — on the CAO project (127 metrics) each check cost ~0.9s, so the
+    five together cost 4.5s of pure re-parsing.
+
+    The cache lives on the Project instance, keyed by metric name. A Project is
+    loaded once and scored once, so the lifetime is right: no stale entries, no
+    cross-project leakage, and nothing to invalidate.
+    """
+    cache = getattr(project, "_metric_shape_cache", None)
+    if cache is None:
+        cache = {}
+        try:
+            object.__setattr__(project, "_metric_shape_cache", cache)
+        except (AttributeError, TypeError):
+            # A frozen Project can't take the attribute — fall through to an
+            # uncached parse rather than failing the check.
+            cache = None
+
+    key = (metric.metric_name, dialect)
+    if cache is not None and key in cache:
+        return cache[key]
+
+    shape = analyze_metric_shape(
         metric.definition_sql or "",
         metric.entity_name,
         dialect,
         tuple(e.entity_name for e in project.entities),
     )
+    if cache is not None:
+        cache[key] = shape
+    return shape
 
 
 def _dialect_of(project: Project) -> str:

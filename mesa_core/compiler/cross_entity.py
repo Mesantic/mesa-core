@@ -60,6 +60,13 @@ FLAT_KEY_PREFIX = "SystemIds_"
 #: Warehouses with no native nested type. They carry keys as flat columns.
 _FLAT_WAREHOUSES = frozenset({SYNAPSE, AZURE_SQL_DATABASE})
 
+#: CTE names an engine will reject. `ASOF` is a DuckDB keyword (the ASOF JOIN),
+#: so `WITH AsOf AS (...)` is a Parser Error there — and DuckDB is the engine the
+#: zoo gate runs on. SPEC_117's appendix spells the scalar CTE `AsOf`; that
+#: spelling does not run, so the default here is `AsOfValue`.
+_RESERVED_CTE_NAMES = frozenset({"asof", "order", "group", "table", "select",
+                                 "from", "where", "join", "union", "window"})
+
 
 def _canonical(dialect: str) -> str:
     """Normalise a dialect name, or raise ``ValueError`` with a useful message.
@@ -427,7 +434,7 @@ def compose_global_scalar_metric(
     dialect: str,
     key_type: str | None = None,
     cte_name: str | None = None,
-    scalar_cte_name: str = "AsOf",
+    scalar_cte_name: str = "AsOfValue",
 ) -> str:
     """P4 — a per-anchor CTE plus a global scalar CTE, combined with a CROSS JOIN.
 
@@ -439,6 +446,11 @@ def compose_global_scalar_metric(
     METRIC-005 reports the scalar CTE at ``info``. That is deliberate: the rule
     says "join on a system key", and here there isn't one, so the shape is
     legitimate and worth naming rather than flagging.
+
+    The scalar CTE is named ``AsOfValue``, not ``AsOf``. ``ASOF`` is a DuckDB
+    keyword (the ASOF JOIN), so ``WITH AsOf AS (...)`` is a Parser Error there —
+    and DuckDB is the engine the zoo gate runs on. SPEC_117's appendix spells it
+    ``AsOf``; that spelling does not run.
 
     Args:
         scalar_expr: The global aggregate, e.g. ``"MAX(OrderDate)"``.
@@ -472,6 +484,12 @@ def compose_global_scalar_metric(
     if scalar_cte_name == (cte_name or f"{related_alias}By{anchor_alias}"):
         raise ValueError(
             "cross_entity: the scalar CTE and the keyed CTE have the same name."
+        )
+    if scalar_cte_name.lower() in _RESERVED_CTE_NAMES:
+        raise ValueError(
+            f"cross_entity: '{scalar_cte_name}' is a reserved word and cannot "
+            f"name a CTE. ASOF is a DuckDB keyword, so `WITH AsOf AS (...)` is "
+            f"a Parser Error there. Use a name like 'AsOfValue'."
         )
 
     read = system_key_read(dialect, related_alias, related_key, key_type)
