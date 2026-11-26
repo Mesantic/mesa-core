@@ -23,6 +23,7 @@ Commands:
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -146,7 +147,14 @@ def new() -> None:
               help="Path to the DuckDB database file (for --from-duckdb).")
 @click.option("--models-dir", default="models", metavar="DIR",
               help="Models directory to scaffold into (default: models).")
-def new_entity(entity: str, from_columns, from_ddl, from_duckdb, duckdb_path, models_dir) -> None:
+@click.option("--keys", "keys", multiple=True, metavar="KEY=EXPR",
+              help="A confirmed foreign key, as KEY=source_expression "
+                   "(e.g. CustomerKey=customer_id). Repeatable. Lands in the "
+                   "raw stub's SystemIds through the composer.")
+@click.option("--warehouse", default="Snowflake", metavar="WAREHOUSE",
+              help="Target warehouse (drives the SystemIds syntax).")
+def new_entity(entity: str, from_columns, from_ddl, from_duckdb, duckdb_path,
+               models_dir, keys, warehouse) -> None:
     """Stamp a mechanical four-tier stub for ONE entity from a column list.
 
     You provide the column list, MESA generates the structure. After
@@ -199,10 +207,32 @@ def new_entity(entity: str, from_columns, from_ddl, from_duckdb, duckdb_path, mo
     if not columns:
         raise click.UsageError("no columns extracted — check your input")
 
-    result = scaffold_entity(entity, columns, models_dir=models_dir)
+    # SPEC_117 S1F: parse the confirmed keys. A malformed pair is a usage
+    # error, not a silent skip — a key the author typed and the tool dropped is
+    # the failure this option exists to prevent.
+    system_keys: dict[str, str] = {}
+    for pair in keys:
+        if "=" not in pair:
+            raise click.UsageError(
+                f"--keys expects KEY=EXPR, got {pair!r}. "
+                f"Example: --keys CustomerKey=customer_id")
+        name, expr = pair.split("=", 1)
+        name, expr = name.strip(), expr.strip()
+        if not name or not expr:
+            raise click.UsageError(
+                f"--keys expects KEY=EXPR, got {pair!r} — both sides are required.")
+        system_keys[name] = expr
+
+    result = scaffold_entity(
+        entity, columns, models_dir=models_dir,
+        system_keys=system_keys or None, warehouse=warehouse)
     click.echo(f"Scaffolded entity '{result.entity_name}' ({len(columns)} columns):")
     for f in result.files_created:
         click.echo(f"  {f}")
+    if system_keys:
+        click.echo(click.style(
+            f"SystemIds carries {', '.join(system_keys)} — the keys are carried "
+            f"as-is, never hashed.", fg="green"))
     click.echo(click.style(
         "Fill in the grain, natural key, and which columns are enrichment vs "
         "system-STRUCT vs link-carrier, then `mesa validate`.", fg="yellow"))
@@ -210,6 +240,142 @@ def new_entity(entity: str, from_columns, from_ddl, from_duckdb, duckdb_path, mo
         "Wide-layer stub created — remember to run `mesa compile "
         f"{result.entity_name}` (or `mesa build`) again once you've added its first "
         "metric file, and every time metrics change.", fg="yellow"))
+
+
+@new.command("metric")
+@click.argument("spec")
+@click.option("--reads", metavar="ENTITY",
+              help="The other entity this metric reads. Omit for an own-only metric.")
+@click.option("--key", metavar="KEY",
+              help="The system key both entities carry (required with --reads).")
+@click.option("--agg", metavar="EXPR",
+              help="The aggregate, written against the related entity "
+                   "(e.g. \"COUNT(DISTINCT Order.ID)\"). Required with --reads.")
+@click.option("--filter", "filter_", metavar="PREDICATE",
+              help="A filter. It goes INSIDE the CTE, never in the terminal ON.")
+@click.option("--warehouse", default="Snowflake", metavar="WAREHOUSE",
+              help="Target warehouse (drives the key-read syntax).")
+@click.option("--models-dir", default="models", metavar="DIR",
+              help="Models directory.")
+def new_metric(spec: str, reads, key, agg, filter_, warehouse, models_dir) -> None:
+    """Write a metric file. With --reads, write the V2 CTE shape.
+
+    \b
+    SPEC is `<Anchor>.<MetricName>`, e.g. `Customer.TotalOrderCount`.
+
+    \b
+    Without --reads the metric reads only its own anchor's raw — the ordinary
+    case, and the output is a plain two-column SELECT.
+
+    \b
+    With --reads the metric reads another entity through a CTE joined on a
+    system key both entities carry. The SQL comes from mesa-core's composer, so
+    the shape is the one the checks expect: the anchor's raw is the only thing
+    in the terminal FROM, the filter lives inside the CTE, and the key never
+    appears in the output.
+
+    \b
+    Examples:
+      mesa new metric Customer.TotalOrderCount
+      mesa new metric Customer.TotalOrderCount --reads Order \\
+          --key CustomerKey --agg "COUNT(DISTINCT Order.ID)"
+      mesa new metric Order.IsFromSegment --reads Customer \\
+          --key CustomerKey --agg "COUNT(DISTINCT Customer.ID)" \\
+          --filter "Customer.Segment = 'BUILDING'"
+    """
+    from mesa_core.compiler.cross_entity import (
+        compose_child_aggregate_metric,
+        compose_filtered_flag_metric,
+        safe_alias,
+    )
+
+    if "." not in spec:
+        raise click.UsageError(
+            "SPEC must be <Anchor>.<MetricName>, e.g. Customer.TotalOrderCount")
+    anchor, metric_name = spec.split(".", 1)
+    anchor, metric_name = anchor.strip(), metric_name.strip()
+    if not anchor or not metric_name:
+        raise click.UsageError(
+            "SPEC must be <Anchor>.<MetricName>, e.g. Customer.TotalOrderCount")
+
+    if reads and not (key and agg):
+        raise click.UsageError(
+            "--reads needs --key and --agg. The key is the system key both "
+            "entities carry; the aggregate is written against the related "
+            "entity.")
+
+    if reads:
+        anchor_model = f"raw_{anchor.lower()}"
+        related_model = f"raw_{reads.lower()}"
+        # A reserved-word entity (`Order`) cannot be a bare alias — DuckDB
+        # rejects `AS Order`. The author writes expressions against the entity
+        # name, so they have to follow the alias the composer chose.
+        anchor_alias = safe_alias(anchor)
+        related_alias = safe_alias(reads)
+        if related_alias != reads:
+            agg = re.sub(rf"(?<![\w.]){re.escape(reads)}\.", f"{related_alias}.", agg)
+            if filter_:
+                filter_ = re.sub(rf"(?<![\w.]){re.escape(reads)}\.",
+                                 f"{related_alias}.", filter_)
+        try:
+            if filter_:
+                sql = compose_filtered_flag_metric(
+                    anchor_model=anchor_model,
+                    related_model=related_model,
+                    anchor_alias=anchor_alias,
+                    related_alias=related_alias,
+                    anchor_key=key,
+                    related_key=key,
+                    metric_name=metric_name,
+                    predicate=filter_,
+                    dialect=warehouse,
+                    key_type="VARCHAR",
+                    anchor_entity=anchor,
+                    related_entity=reads,
+                )
+            else:
+                sql = compose_child_aggregate_metric(
+                    anchor_model=anchor_model,
+                    related_model=related_model,
+                    anchor_alias=anchor_alias,
+                    related_alias=related_alias,
+                    anchor_key=key,
+                    related_key=key,
+                    metric_name=metric_name,
+                    agg_expr=agg,
+                    dialect=warehouse,
+                    key_type="VARCHAR",
+                    anchor_entity=anchor,
+                    related_entity=reads,
+                )
+        except ValueError as exc:
+            raise click.UsageError(str(exc)) from exc
+    else:
+        sql = (
+            f"SELECT\n"
+            f"  {anchor}.ID\n"
+            f"  , <FILL IN the expression> AS {metric_name}\n"
+            f"FROM {{{{ ref('raw_{anchor.lower()}') }}}} AS {anchor}\n"
+        )
+
+    target_dir = Path(models_dir) / "metric_layer" / f"{anchor}_Metrics"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / f"{metric_name.lower()}.sql"
+    if target.exists():
+        raise click.UsageError(f"{target} already exists — refusing to overwrite")
+
+    header = (
+        f"-- METRIC: {metric_name}\n"
+        f"-- Owner: <FILL IN>\n"
+    )
+    target.write_text(header + sql + "\n")
+
+    click.echo(f"Wrote {target}")
+    if reads:
+        click.echo(click.style(
+            f"Reads {reads} through a CTE joined on {key}. The anchor's raw is "
+            f"the only thing in the terminal FROM.", fg="green"))
+    click.echo("Next: fill in the Owner, then `mesa validate`.")
 
 
 @cli.command()

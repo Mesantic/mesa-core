@@ -44,6 +44,8 @@ from mesa_core.warehouses import (
 __all__ = [
     "system_ids_items",
     "system_key_read",
+    "system_ids_column_names",
+    "safe_alias",
     "compose_child_aggregate_metric",
     "compose_filtered_flag_metric",
     "compose_global_scalar_metric",
@@ -59,6 +61,61 @@ FLAT_KEY_PREFIX = "SystemIds_"
 
 #: Warehouses with no native nested type. They carry keys as flat columns.
 _FLAT_WAREHOUSES = frozenset({SYNAPSE, AZURE_SQL_DATABASE})
+
+#: Words that cannot be a bare table alias. A reserved word parses under
+#: sqlglot but the engine rejects it: `FROM {{ ref('raw_order') }} AS Order`
+#: is a Parser Error in DuckDB, and `Order` is the commonest entity name in
+#: the product. The list is the reserved words that are also plausible entity
+#: names — a full SQL keyword list would be noise.
+_RESERVED_ALIASES = frozenset({
+    "order", "group", "table", "select", "from", "where", "join", "left",
+    "right", "inner", "outer", "full", "cross", "union", "all", "any",
+    "and", "or", "not", "null", "case", "when", "then", "else", "end",
+    "user", "current", "session", "column", "row", "rows", "range",
+    "partition", "over", "window", "filter", "having", "limit", "offset",
+    "insert", "update", "delete", "create", "drop", "alter", "index",
+    "view", "schema", "database", "primary", "foreign", "key", "check",
+    "default", "values", "set", "into", "as", "on", "using", "distinct",
+    "between", "like", "in", "is", "exists", "cast", "interval", "date",
+    "time", "timestamp", "year", "month", "day", "hour", "minute", "second",
+})
+
+
+def safe_alias(entity_name: str) -> str:
+    """A table alias from an entity name that no engine will reject.
+
+    ``Order`` -> ``OrderTbl``. The entity name is used as-is unless it is a
+    reserved word, because a bare ``AS Order`` is a Parser Error in DuckDB and
+    ``Order`` is the commonest entity name in the product.
+
+    Pluralising was the first attempt and it was worse: it produced CTE names
+    like ``OrdersByCustomers``, and the alias is also the prefix in
+    ``<alias>.ID``, so a plural alias made the identity column read as
+    ``Customers.ID`` on a metric whose anchor is one Customer. A suffix keeps
+    the name singular and readable while staying legal.
+    """
+    name = (entity_name or "").strip()
+    if not name:
+        return "Related"
+    if name.lower() in _RESERVED_ALIASES:
+        return f"{name}Tbl"
+    return name
+
+
+def system_ids_column_names(dialect: str, keys: dict[str, str]) -> list[str]:
+    """The output column names a ``SystemIds`` emission produces.
+
+    A struct warehouse produces one column, ``SystemIds``. A flat warehouse
+    produces one per key, ``SystemIds_<Key>``. A caller needs this to build a
+    draft's column list without re-deriving the rule.
+    """
+    if not keys:
+        raise ValueError(
+            "system_ids_column_names: a SystemIds struct needs at least one key."
+        )
+    if _canonical(dialect) in _FLAT_WAREHOUSES:
+        return [f"{FLAT_KEY_PREFIX}{name}" for name in keys]
+    return [SYSTEM_IDS_ALIAS]
 
 #: CTE names an engine will reject. `ASOF` is a DuckDB keyword (the ASOF JOIN),
 #: so `WITH AsOf AS (...)` is a Parser Error there — and DuckDB is the engine the
@@ -243,6 +300,18 @@ def _check_ident(value: str, what: str) -> None:
 
 # ── P1 / P2: child aggregate ───────────────────────────────────────────────
 
+def _cte_name_for(related_alias: str, anchor_alias: str,
+                  related_entity: str | None, anchor_entity: str | None) -> str:
+    """The keyed CTE's name, derived from the ENTITY names when known.
+
+    An alias can be mangled for a reserved word (``Order`` -> ``OrderTbl``),
+    and a CTE name that changes under the author is a reference that breaks:
+    the author writes ``OrderByCustomer.Total`` in a ``value_expr`` and the
+    composer emits ``OrderTblByCustomer``.
+    """
+    return f"{related_entity or related_alias}By{anchor_entity or anchor_alias}"
+
+
 def compose_child_aggregate_metric(
     *,
     anchor_model: str,
@@ -258,6 +327,8 @@ def compose_child_aggregate_metric(
     dialect: str,
     key_type: str | None = None,
     cte_name: str | None = None,
+    anchor_entity: str | None = None,
+    related_entity: str | None = None,
 ) -> str:
     """P1/P2 — aggregate the related entity in a CTE, join it on a system key.
 
@@ -316,7 +387,8 @@ def compose_child_aggregate_metric(
         )
 
     read = system_key_read(dialect, related_alias, related_key, key_type)
-    cte = cte_name or f"{related_alias}By{anchor_alias}"
+    cte = cte_name or _cte_name_for(
+        related_alias, anchor_alias, related_entity, anchor_entity)
 
     cte_lines = [
         f"SELECT",
@@ -360,6 +432,8 @@ def compose_filtered_flag_metric(
     dialect: str,
     key_type: str | None = None,
     cte_name: str | None = None,
+    anchor_entity: str | None = None,
+    related_entity: str | None = None,
 ) -> str:
     """The filtered-flag shape — a 0/1 flag from whether a related row exists.
 
@@ -393,7 +467,8 @@ def compose_filtered_flag_metric(
         )
 
     read = system_key_read(dialect, related_alias, related_key, key_type)
-    cte = cte_name or f"{related_alias}Matching{anchor_alias}"
+    cte = cte_name or _cte_name_for(
+        related_alias, anchor_alias, related_entity, anchor_entity)
 
     cte_lines = [
         "SELECT",
@@ -435,6 +510,8 @@ def compose_global_scalar_metric(
     key_type: str | None = None,
     cte_name: str | None = None,
     scalar_cte_name: str = "AsOfValue",
+    anchor_entity: str | None = None,
+    related_entity: str | None = None,
 ) -> str:
     """P4 — a per-anchor CTE plus a global scalar CTE, combined with a CROSS JOIN.
 
@@ -481,7 +558,8 @@ def compose_global_scalar_metric(
         raise ValueError(
             "cross_entity: anchor_model and related_model are the same model."
         )
-    if scalar_cte_name == (cte_name or f"{related_alias}By{anchor_alias}"):
+    if scalar_cte_name == (cte_name or _cte_name_for(
+            related_alias, anchor_alias, related_entity, anchor_entity)):
         raise ValueError(
             "cross_entity: the scalar CTE and the keyed CTE have the same name."
         )
@@ -493,7 +571,8 @@ def compose_global_scalar_metric(
         )
 
     read = system_key_read(dialect, related_alias, related_key, key_type)
-    cte = cte_name or f"{related_alias}By{anchor_alias}"
+    cte = cte_name or _cte_name_for(
+        related_alias, anchor_alias, related_entity, anchor_entity)
 
     keyed_lines = [
         "SELECT",

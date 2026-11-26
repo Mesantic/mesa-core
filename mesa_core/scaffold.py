@@ -104,11 +104,30 @@ def _columns_from_duckdb(table_name: str, db_path: str | None = None) -> list[st
     return [str(r[0]) for r in rows]
 
 
-def _raw_sql_stub(entity_name: str, columns: list[str]) -> str:
+def _raw_sql_stub(entity_name: str, columns: list[str],
+                  system_keys: dict[str, str] | None = None,
+                  warehouse: str = "Snowflake") -> str:
     alias_lines = "".join(
         f"        , Source.{col} AS {_pascal_case(col)}\n"
         for col in columns
     )
+    # SPEC_117 S1F: a confirmed foreign key lands in SystemIds, through the
+    # composer — never re-implemented here. A key that is dropped from the stub
+    # is the exact failure the slice exists to prevent: the author says "yes,
+    # this references Customer", the stub omits it, and the metric that needs
+    # it has nothing to join on.
+    system_ids_line = ""
+    if system_keys:
+        from mesa_core.compiler.cross_entity import (
+            system_ids_items,
+            system_ids_column_names,
+        )
+        emitted = system_ids_items(warehouse, system_keys)
+        if system_ids_column_names(warehouse, system_keys) == ["SystemIds"]:
+            system_ids_line = f"        , {emitted} AS SystemIds\n"
+        else:
+            system_ids_line = f"        , {emitted}\n"
+
     return (
         f"-- RAW ENTITY: {entity_name}\n"
         f"-- Grain: one row per {entity_name.lower()} <-- FILL IN the exact grain>\n"
@@ -122,6 +141,7 @@ def _raw_sql_stub(entity_name: str, columns: list[str]) -> str:
         f"SELECT\n"
         f"    BASE64_ENCODE(SHA2_BINARY(TO_VARCHAR(<FILL IN natural key>), 256)) AS ID\n"
         f"{alias_lines}"
+        f"{system_ids_line}"
         f"FROM {{{{ source('<source>', '<table>') }}}} AS Source\n"
     )
 
@@ -166,6 +186,8 @@ def scaffold_entity(
     columns: list[str],
     *,
     models_dir: str | Path = "models",
+    system_keys: dict[str, str] | None = None,
+    warehouse: str = "Snowflake",
 ) -> ScaffoldResult:
     """Stamp the four-tier stub for ONE entity from a column list.
 
@@ -175,6 +197,10 @@ def scaffold_entity(
       metric_layer/<Entity>_Metrics/ (empty) + _<entity>_metrics.yml sidecar
       wide_layer/<Entity>Wide.sql (auto-assembly stub) + _wide.yml
       sources/<source>.yml stub
+
+    ``system_keys`` (SPEC_117 S1F) is ``{key_name: source_expression}`` for the
+    foreign keys the author confirmed. They land in the raw stub's ``SystemIds``
+    through mesa-core's composer. Omit it and the stub is unchanged.
     """
     if not entity_name:
         raise ValueError("entity name is required")
@@ -188,7 +214,8 @@ def scaffold_entity(
     raw_dir = root / "raw_layer" / entity_name
     raw_dir.mkdir(parents=True, exist_ok=True)
     raw_file = raw_dir / f"{entity_name}Raw.sql"
-    raw_file.write_text(_raw_sql_stub(entity_name, columns))
+    raw_file.write_text(_raw_sql_stub(
+        entity_name, columns, system_keys=system_keys, warehouse=warehouse))
     created.append(str(raw_file))
 
     # 2. Metric layer — empty folder + sidecar
