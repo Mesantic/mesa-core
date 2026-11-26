@@ -84,6 +84,16 @@ class Project:
     sources: dict = field(default_factory=dict)
     target_dir: str = "target"
     load_errors: list[str] = field(default_factory=list)
+    # ``model name -> column names`` for every raw model a yml sidecar declares
+    # (``schema.yml``, ``_raw.yml``). Empty when the project declares none —
+    # TEST-001 then reports n_a rather than a pass it never earned.
+    sidecar_columns: dict = field(default_factory=dict)
+    # ``wide model name -> its SQL`` for every model in ``wide_layer/``.
+    # SPEC_117 S1B decision D-6. WIDE-001 and WIDE-002 read this; before it
+    # existed they reported n_a on every project, so two checks were decorative.
+    # Empty when the project has no wide layer — the checks then say n_a, which
+    # is honest, rather than passing on SQL they never read.
+    wide_sql: dict = field(default_factory=dict)
 
 
 # ── Path resolution ──────────────────────────────────────────────────────────
@@ -391,6 +401,7 @@ def _build_entity(models_dir: Path, raw_dir: Path, sql_file: Path,
         identity_description=identity_description,
         wide_join_type=wide_join_type,
         system_keys=parse_system_keys(sql),
+        raw_model_name=sql_file.stem,
     )
 
 
@@ -532,6 +543,65 @@ def _load_sources(models_dir: Path, errors: list[str]) -> dict:
 
 # ── Public entry point ───────────────────────────────────────────────────────
 
+def _load_sidecar_columns(models_dir: Path) -> dict:
+    """``model name -> declared column names`` for every raw model a yml declares.
+
+    Reads ``models/*.yml`` and ``raw_layer/*.yml`` (``schema.yml``, ``_raw.yml``).
+    Only raw models are kept (``entity_of_raw_model`` resolves them), so a source
+    file or a view's yml never appears. Never raises: an unreadable file is
+    skipped, and TEST-001 reports n_a when nothing was loaded.
+    """
+    out: dict = {}
+    if not _YAML_AVAILABLE:
+        return out
+    files: list[Path] = sorted(models_dir.glob("*.yml"))
+    raw_dir = models_dir / "raw_layer"
+    if raw_dir.is_dir():
+        files.extend(sorted(raw_dir.glob("*.yml")))
+    for yml in files:
+        try:
+            doc = yaml.safe_load(yml.read_text()) or {}
+        except Exception:  # noqa: BLE001 — one bad yml must not stop the load
+            continue
+        if not isinstance(doc, dict):
+            continue
+        for model in doc.get("models", []) or []:
+            if not isinstance(model, dict):
+                continue
+            name = model.get("name") or ""
+            if not name or not entity_of_raw_model(name):
+                continue
+            cols = [str(c.get("name")) for c in (model.get("columns") or [])
+                    if isinstance(c, dict) and c.get("name")]
+            if cols:
+                out[name] = tuple(cols)
+    return out
+
+
+def _load_wide_sql(models_dir: Path) -> dict:
+    """``wide model name -> SQL`` for every model in ``wide_layer/``.
+
+    SPEC_117 S1B (D-6). The wide layer is generated, but it is still authored
+    SQL on disk and the two wide checks have to read it: WIDE-001 looks for the
+    same key in two structs, WIDE-002 for a resolved foreign ID surviving into
+    the wide. Without this the loader exposed no wide SQL at all and both
+    checks reported n_a on every project — two checks that never ran.
+
+    Never raises: an unreadable file is skipped, and the checks report n_a when
+    nothing was loaded rather than a pass they never earned.
+    """
+    out: dict = {}
+    wide_dir = models_dir / "wide_layer"
+    if not wide_dir.is_dir():
+        return out
+    for sql_file in sorted(wide_dir.glob("*.sql")):
+        try:
+            out[sql_file.stem] = sql_file.read_text()
+        except OSError:
+            continue
+    return out
+
+
 def load_project(path: str | Path) -> Project:
     """Load a MESA four-tier project from disk.
 
@@ -570,6 +640,8 @@ def load_project(path: str | Path) -> Project:
     metrics = _load_metrics(models_dir, errors)
     views = _load_views(models_dir, errors)
     sources = _load_sources(models_dir, errors)
+    sidecar_columns = _load_sidecar_columns(models_dir)
+    wide_sql = _load_wide_sql(models_dir)
 
     return Project(
         name=name,
@@ -580,4 +652,6 @@ def load_project(path: str | Path) -> Project:
         sources=sources,
         target_dir="target",
         load_errors=errors,
+        sidecar_columns=sidecar_columns,
+        wide_sql=wide_sql,
     )

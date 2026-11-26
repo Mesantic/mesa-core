@@ -25,6 +25,13 @@ _GROUP_ORDER = [
     ("ENRICH", "ENRICHMENT & DOCS"),
     ("DOC", "ENRICHMENT & DOCS"),
     ("MESA-SEC", "SAFETY"),
+    # SPEC_117 S1B. These four families had no group, so `_group_for` returned
+    # a label that isn't in `_GROUP_LABELS` and the renderer dropped every one
+    # of their results — the checks ran and their findings were invisible.
+    ("METRIC", "RAW BOUNDARY — METRICS"),
+    ("WIDE", "RAW BOUNDARY — WIDE & VIEWS"),
+    ("VIEW", "RAW BOUNDARY — WIDE & VIEWS"),
+    ("TEST", "RAW BOUNDARY — TESTS"),
 ]
 
 # Ordered, de-duplicated labels in scorecard order.
@@ -38,6 +45,7 @@ _STATUS_GLYPH = {
     "warn": "WARN",
     "fail": "FAIL",
     "n_a": "N/A ",
+    "info": "INFO",
 }
 
 

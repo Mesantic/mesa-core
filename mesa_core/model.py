@@ -54,6 +54,9 @@ class Entity:
     # caller keeps working. Read by METRIC-003, which needs to know whether a
     # terminal join's key is present on *both* sides.
     system_keys: tuple[str, ...] = ()
+    # Raw model filename stem (e.g. `raw_order`) when loaded from a project.
+    # Optional so existing direct test construction of Entity stays unchanged.
+    raw_model_name: str = ""
 
 
 @dataclass(frozen=True)

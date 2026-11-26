@@ -128,6 +128,38 @@ def test_snake_case_raw_naming_is_detected():
     assert CODE_CROSS_ENTITY_JOIN in _codes(sql, entity_name="OrderEvent")
 
 
+def test_non_conventional_raw_name_detected_with_registry():
+    """A loaded-project registry must resolve non-conventional raw model names."""
+    sql = (
+        "SELECT\n"
+        "  TO_BASE64(SHA256(CAST(E.event_id AS STRING))) AS ID\n"
+        "FROM {{ source('src', 'events') }} AS E\n"
+        "LEFT JOIN {{ ref('customer_semantic_raw') }} AS C ON E.customer_id = C.ID\n"
+    )
+    result = verify_raw_contract(
+        sql,
+        entity_name="OrderEvent",
+        entity_registry={"customer_semantic_raw": "Customer"},
+    )
+    assert CODE_CROSS_ENTITY_JOIN in {f.code for f in result.findings}
+
+
+def test_non_conventional_self_name_skips_with_registry():
+    """Registry lookup must still skip self-references once resolved."""
+    sql = (
+        "SELECT\n"
+        "  TO_BASE64(SHA256(CAST(E.event_id AS STRING))) AS ID\n"
+        "FROM {{ source('src', 'events') }} AS E\n"
+        "LEFT JOIN {{ ref('orderevent_semantic_raw') }} AS P ON E.event_id = P.ID\n"
+    )
+    result = verify_raw_contract(
+        sql,
+        entity_name="OrderEvent",
+        entity_registry={"orderevent_semantic_raw": "OrderEvent"},
+    )
+    assert CODE_CROSS_ENTITY_JOIN not in {f.code for f in result.findings}
+
+
 # ── STRUCT-008: a raw model hashes something that isn't its own ID ──────────
 
 def test_hashed_link_fires():

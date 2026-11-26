@@ -31,6 +31,7 @@ import re
 from typing import Callable
 
 from mesa_core.evaluate.framework import CheckResult
+from mesa_core.evaluate.raw_boundary import RAW_BOUNDARY_CHECKS
 from mesa_core.naming import entity_of_raw_model, entity_of_wide_model, norm, snake
 from mesa_core.project import Project
 
@@ -212,18 +213,24 @@ def check_orphaned_metrics(project: Project) -> list[CheckResult]:
 
 
 def check_tier_crossing(project: Project) -> list[CheckResult]:
-    """STRUCT-003 — a view reading raw, a metric reading another entity's raw.
+    """STRUCT-003 — a view reading raw, a metric reading a wide.
 
-    Advisory (warn, not fail): MESA allows cross-entity reads through declared
-    link STRUCTs, but a metric reaching another entity's raw directly is a
-    signal the relationship wasn't declared at the Raw Layer first — worth
-    surfacing, not worth blocking.
+    Advisory (warn, not fail). Two things are still this check's business:
 
-    Scope note: this check inspects metrics and views only. It never inspects a
-    raw model, so it cannot see a raw-to-raw join — that is STRUCT-005 (SPEC_114,
-    not built). It resolves model names through ``naming``, so both the
-    ``<Entity>Raw`` and ``raw_<entity>`` conventions are seen. Key on lineage,
-    not names.
+      * a view reading a raw model directly — a view is the consumer-facing
+        tier, and it should read the wide;
+      * a metric reading a wide model — the wide is downstream of the metrics,
+        so a metric reading it is a cycle waiting to happen.
+
+    **The cross-entity branch is gone.** SPEC_117 S1B moved it to METRIC-001,
+    which asks the question this check could not: *where* does the second entity
+    sit? This check asked ``ref.endswith("Raw")``, and that cannot tell a
+    build-time hash join from a CTE on a system key — both contain
+    ``ref('raw_order')``. It warned on the exact shape V2 requires, which is why
+    the zoo scored 34 warnings on its own reference implementation.
+
+    Its old ``why`` text said "declare it as a link STRUCT first". That is the
+    doctrine V2 replaced, and it is gone with the branch.
     """
     results: list[CheckResult] = []
     violations: list[str] = []
@@ -234,25 +241,23 @@ def check_tier_crossing(project: Project) -> list[CheckResult]:
                 violations.append(f"view {v.view_name} reads {ref} (raw) directly")
     for m in project.metrics:
         for ref in _all_refs(m.definition_sql or ""):
-            raw_entity = entity_of_raw_model(ref)
-            if raw_entity:
-                if raw_entity != norm(m.entity_name):
-                    violations.append(
-                        f"metric {m.metric_name} ({m.entity_name}) reads {ref}")
-            elif entity_of_wide_model(ref):
+            if entity_of_wide_model(ref):
                 violations.append(f"metric {m.metric_name} reads {ref} (wide layer)")
 
     if not violations:
         results.append(_pass("STRUCT-003", None,
-                             "no tier-crossing — views read wide, metrics read their own raw"))
+                             "no tier-crossing — views read wide, metrics read "
+                             "their own raw or a CTE over another entity"))
     else:
         results.append(_warn(
             "STRUCT-003", None,
-            f"{len(violations)} cross-entity raw read(s): {'; '.join(violations[:5])}",
-            "a metric reading another entity's raw is usually a sign the "
-            "relationship wasn't declared as a link STRUCT at the Raw Layer first "
-            "— declare the link, then read through it.",
-            "MESA Rulebook — 'The Four Tiers' and 'Link STRUCTs & Entity Isolation'",
+            f"{len(violations)} tier-crossing read(s): {'; '.join(violations[:5])}",
+            "a view that reads a raw skips the wide layer, so it re-derives "
+            "joins the wide already did; a metric that reads a wide is reading "
+            "its own downstream output, which is a cycle waiting to happen.",
+            "MESA Rulebook — 'The Four Tiers'. For a metric that needs another "
+            "entity, see METRIC-001: read it through a CTE joined on a system "
+            "key.",
         ))
     return results
 
@@ -927,4 +932,7 @@ CHECKS: list[Callable[[Project], list[CheckResult]]] = [
     check_sidecar_column_descriptions,
     check_source_completeness,
     check_safety_rollup,
+    # SPEC_117 S1B — the V2 checks. Appended rather than interleaved so the
+    # existing scorecard order (and every test that reads it) is unchanged.
+    *RAW_BOUNDARY_CHECKS,
 ]

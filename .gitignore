@@ -20,3 +20,6 @@ venv/
 # which is intentionally committed as a worked example for `mesa learn`).
 /target/
 !mesa_core/learn/fixture/target/
+
+# Local editor/task scratch — absolute paths, not project config
+.vscode/

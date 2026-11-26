@@ -25,7 +25,10 @@ roll-up:
 ``warn`` earns half credit — it's a nudge, not a violation, but it still costs
 you in the grade. ``n_a`` means "not applicable here" and is skipped from both
 numerator and denominator (it never drags a grade down for a check that simply
-doesn't apply to this entity).
+doesn't apply to this entity). ``info`` is a finding worth naming that is not a
+problem (a legitimate exception, or a check that couldn't read the input): it
+is shown on the scorecard and skipped from the grade exactly like ``n_a``, so it
+never earns credit it didn't earn and never costs credit either.
 
 The ``percent`` maps onto a letter-grade band (``grade_band``) shared by
 entities and the project as a whole.
@@ -41,7 +44,7 @@ from typing import Callable, Literal
 from mesa_core.project import Project
 
 
-CheckStatus = Literal["pass", "warn", "fail", "n_a"]
+CheckStatus = Literal["pass", "warn", "fail", "n_a", "info"]
 
 
 @dataclass
@@ -145,11 +148,12 @@ def grade_band(percent: float) -> str:
 
 
 def _weighted_percent(results: list[CheckResult]) -> float:
-    """Weighted pass-ratio → percent. n_a is excluded; warn earns half credit."""
+    """Weighted pass-ratio → percent. n_a and info are excluded; warn earns
+    half credit."""
     earned = 0.0
     total = 0.0
     for r in results:
-        if r.status == "n_a":
+        if r.status in ("n_a", "info"):
             continue
         total += r.weight
         if r.status == "pass":

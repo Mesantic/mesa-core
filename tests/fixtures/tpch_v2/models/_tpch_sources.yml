@@ -1,0 +1,11 @@
+version: 2
+sources:
+  - name: tpch
+    database: tpch
+    schema: main
+    tables:
+      - name: customer
+      - name: orders
+      - name: lineitem
+      - name: part
+      - name: supplier

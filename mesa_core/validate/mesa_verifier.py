@@ -42,7 +42,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Literal
 
-from mesa_core.naming import entity_of_raw_model
+from mesa_core.naming import entity_of_raw_model, norm
 
 
 # -- Finding taxonomy (SPEC_36 Part A) ---------------------------------------
@@ -353,23 +353,39 @@ def _entity_name_from_model(model_name: str) -> str | None:
     return entity_of_raw_model(model_name)
 
 
-def _find_cross_entity_joins(sql: str, own_entity: str | None) -> list[str]:
+def _find_cross_entity_joins(sql: str, own_entity: str | None,
+                             entity_registry: dict[str, str] | None = None) -> list[str]:
     """Return the other-entity raw models this SQL reads, if any.
 
     ``own_entity`` is the entity this model defines. A reference to its OWN raw
     (a self-join, or a ref to its own generated wide) is not a finding. When
     ``own_entity`` is None the caller doesn't know the entity name, so every
     other-entity reference is reported.
+
+    ``entity_registry`` maps a model name to the entity it defines, for models
+    whose name doesn't follow the ``<Entity>Raw`` / ``raw_<entity>`` convention.
+    SPEC_117 S1B: without it, a ``ref()`` to a model named something else — a
+    staging model, a renamed raw — resolves to no entity and the cross-entity
+    read goes unreported. The registry is the caller's loaded project, so the
+    answer comes from lineage rather than from a name suffix.
     """
     hits: list[str] = []
+    registry = {k.lower(): v for k, v in (entity_registry or {}).items()}
     for m in _OTHER_ENTITY_REF_RE.finditer(sql):
         target = m.group("ref") or m.group("path") or ""
         # Strip a warehouse path down to its last segment.
         target = target.rsplit(".", 1)[-1].strip("`\"'")
-        other = _entity_name_from_model(target)
+        other = None
+        if registry:
+            # Prefer explicit project lineage over naming heuristics.
+            registered = registry.get(target.lower())
+            if registered is not None:
+                other = norm(registered)
+        if other is None:
+            other = _entity_name_from_model(target)
         if other is None:
             continue
-        if own_entity and other.lower() == own_entity.lower():
+        if own_entity and other.lower() == norm(own_entity):
             continue
         if target not in hits:
             hits.append(target)
@@ -425,6 +441,7 @@ def verify_raw_contract(
     sql: str,
     identity_column: str = "ID",
     entity_name: str | None = None,
+    entity_registry: dict[str, str] | None = None,
 ) -> VerificationResult:
     """
     Verify a table's defining SQL against the MESA raw-layer contract.
@@ -436,6 +453,9 @@ def verify_raw_contract(
             self-reference (not a finding) from a cross-entity reference (a
             blocking finding). When None, every other-entity raw reference is
             reported — the conservative direction.
+        entity_registry: Optional mapping of ``model_name -> entity_name`` from
+            the loaded project. Used when a referenced model name does not
+            follow raw naming convention.
 
     Returns:
         VerificationResult with:
@@ -518,7 +538,11 @@ def verify_raw_contract(
     # -- Entity boundary (BLOCK) — SPEC_114 STRUCT-005 -------------------------
     # A raw model never resolves another entity at build time. It carries that
     # entity's system key as-is and the join happens at the point of need.
-    cross_entity = _find_cross_entity_joins(sql, entity_name)
+    cross_entity = _find_cross_entity_joins(
+        sql,
+        entity_name,
+        entity_registry=entity_registry,
+    )
     if cross_entity:
         findings.append(Finding(
             code=CODE_CROSS_ENTITY_JOIN,
