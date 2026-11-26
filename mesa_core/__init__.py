@@ -16,4 +16,4 @@ aiosqlite, pydantic, or anything under ``api.*``. It is a pure, stateless,
 one-shot compiler.
 """
 
-__version__ = "0.3.1"
+__version__ = "0.3.2"
