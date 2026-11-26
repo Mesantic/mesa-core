@@ -22,6 +22,7 @@ Commands:
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -652,6 +653,166 @@ def conformance(out: str, to_stdout: bool) -> None:
 
     if not report.ok:
         sys.exit(1)
+
+
+@cli.command("blast-radius")
+@click.argument("entity")
+@click.option("--models-dir", default="models", metavar="DIR",
+              help="Models directory.")
+@click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
+def blast_radius_cmd(entity: str, models_dir: str, as_json: bool) -> None:
+    """What has to be rebuilt when ENTITY changes (SPEC_117 S1E).
+
+    \b
+    This is a STRUCTURAL COUNT from the dependency graph. It is not a time
+    estimate and not a cost estimate — nobody can defend a number that looks
+    like one and isn't.
+
+    \b
+    Two kinds of edge count:
+      - a ref() edge: a model that names the changed model directly;
+      - a cross-entity read: another entity's metric that reads the changed
+        entity through a CTE. This is the edge a text search misses, because
+        the metric's terminal FROM is its own anchor, so grepping for the
+        changed entity's name finds nothing.
+
+    \b
+    Examples:
+      mesa blast-radius Customer
+      mesa blast-radius Customer --json
+    """
+    from mesa_core.compiler.blast import blast_radius
+
+    proj = _load(models_dir)
+    result = blast_radius(proj, entity)
+
+    if as_json:
+        click.echo(json.dumps(result.to_dict(), indent=2))
+        return
+
+    click.echo(click.style(f"Blast radius: {result.entity}", bold=True))
+    click.echo(f"  {result.count} model(s) rebuild")
+    for layer, names in sorted(result.by_layer().items()):
+        click.echo(f"  {layer}: {', '.join(names)}")
+    if result.cross_entity_metrics:
+        click.echo(
+            f"  cross-entity metrics ({len(result.cross_entity_metrics)}): "
+            f"{', '.join(result.cross_entity_metrics)}")
+    click.echo(click.style(f"  basis: {result.basis}", fg="yellow"))
+
+
+@cli.command("check-manifest")
+@click.argument("manifest_path", type=click.Path(exists=False, dir_okay=False))
+@click.option("--strict", is_flag=True,
+              help="Exit 1 when any raw-to-raw edge is found.")
+def check_manifest_cmd(manifest_path: str, strict: bool) -> None:
+    """Find raw-to-raw edges in a dbt manifest (SPEC_117 S1E).
+
+    \b
+    A raw model never resolves another entity at build time. This reads the
+    manifest's own depends_on edges, so it follows lineage rather than matching
+    on a name suffix — a raw named anything at all is caught.
+
+    \b
+    A missing or unreadable manifest is an ERROR, not a skip. A gate that skips
+    silently is not a gate: it reports health it never verified.
+
+    \b
+    Examples:
+      mesa check-manifest target/manifest.json
+      mesa check-manifest target/manifest.json --strict
+    """
+    from mesa_core.validate.manifest_check import (
+        ManifestError,
+        find_raw_to_raw_edges,
+    )
+
+    path = Path(manifest_path)
+    if not path.is_file():
+        click.echo(click.style(
+            f"ERROR: no manifest at {path}. Run `dbt parse` first — a missing "
+            f"manifest is an error, not a clean result.", fg="red", bold=True),
+            err=True)
+        sys.exit(2)
+
+    try:
+        manifest = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        click.echo(click.style(
+            f"ERROR: cannot read {path}: {exc}", fg="red", bold=True), err=True)
+        sys.exit(2)
+
+    try:
+        edges = find_raw_to_raw_edges(manifest)
+    except ManifestError as exc:
+        click.echo(click.style(f"ERROR: {exc}", fg="red", bold=True), err=True)
+        sys.exit(2)
+
+    if not edges:
+        click.echo(click.style(
+            "No raw-to-raw edges. Every raw model carries its keys and joins "
+            "at the point of need.", fg="green"))
+        return
+
+    for edge in edges:
+        click.echo(click.style(
+            f"RAW-TO-RAW  {edge.model} depends on {edge.depends_on}",
+            fg="yellow", bold=True))
+        click.echo(
+            f"  Carry {edge.depends_entity or edge.depends_on}'s system key "
+            f"as-is inside SystemIds and join at the point of need — a "
+            f"metric's CTE, or a view.")
+
+    click.echo(click.style(
+        f"{len(edges)} raw-to-raw edge(s).", fg="yellow"))
+    if strict:
+        sys.exit(1)
+
+
+@cli.command("migrate-v2")
+@click.option("--models-dir", default="models", metavar="DIR",
+              help="Models directory.")
+@click.option("--plan", "plan_only", is_flag=True,
+              help="Produce the plan. This is the only mode that exists today.")
+@click.option("--out", default=None, metavar="PATH",
+              help="Write the plan here instead of stdout.")
+def migrate_v2_cmd(models_dir: str, plan_only: bool, out) -> None:
+    """Plan a V2 migration. READ-ONLY — it never edits a file (SPEC_117 S1E).
+
+    \b
+    Produces the inventory: every metric's pattern class (P0 own-only, P1 child
+    aggregate, P2 terminal join, P3 multi-entity, P4 global scalar), and the
+    key-availability verdict per cross-entity read.
+
+    \b
+    Every claim is labelled VERIFIED (parsed from the file) or UNVERIFIED
+    (inferred). A plan that mixes the two without saying which is which is how
+    a migration gets approved on a guess.
+
+    \b
+    `--apply` does not exist yet. S1G builds it, and only after Z1-Z4 have
+    proved the shapes on real data.
+
+    \b
+    Examples:
+      mesa migrate-v2 --plan
+      mesa migrate-v2 --plan --out V2_MIGRATION_PLAN.md
+    """
+    from mesa_core.migrate_v2 import build_plan, render_plan
+
+    proj = _load(models_dir)
+    plan = build_plan(proj)
+    text = render_plan(plan)
+
+    if out:
+        Path(out).write_text(text)
+        click.echo(f"Wrote {out}")
+    else:
+        click.echo(text)
+
+    if not plan_only:
+        click.echo(click.style(
+            "Note: --apply is not built. This run wrote nothing.", fg="yellow"))
 
 
 def main() -> None:
