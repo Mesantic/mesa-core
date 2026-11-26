@@ -95,10 +95,14 @@ def _terminal_projection_has_division(metric_sql: str, dialect: str) -> tuple[bo
     swallowing it, because a silent parse failure would quietly restore the
     zero-fill this rule exists to remove.
 
-    Only the outermost SELECT is inspected. A division inside a CTE is a
-    different thing: the CTE's result is consumed by the terminal projection,
-    and if that projection is a 0/1 flag the metric is a flag, not a ratio.
-    That's the IsLikelyMoveEvent shape, and it keeps its '0'.
+    Only the outermost SELECT is inspected, **plus one hop into a CTE** when a
+    terminal projection is a bare column reference to a CTE column. That hop is
+    SPEC_117 S1C: V2 moves the division into a CTE and the terminal projection
+    becomes ``Agg.Ratio``, so a rule that only looked at the outermost SELECT
+    saw no division and zero-filled the ratio — turning "no data" into "0%".
+
+    A division inside a CTE is still not a ratio when the terminal projection
+    is a 0/1 flag. That's the IsLikelyMoveEvent shape, and it keeps its '0'.
     """
     if not _SQLGLOT_AVAILABLE:  # pragma: no cover — sqlglot is pinned
         return False, "sqlglot not installed"
@@ -116,19 +120,67 @@ def _terminal_projection_has_division(metric_sql: str, dialect: str) -> tuple[bo
     if select is None:
         return False, "no SELECT found"
 
+    # CTE name -> its SELECT, so a bare `Agg.Ratio` can be resolved one hop.
+    cte_selects: dict[str, _exp.Select] = {}
+    with_clause = tree.args.get("with_") if isinstance(tree, _exp.Expression) else None
+    if with_clause is not None:
+        for cte in with_clause.expressions:
+            body = cte.this
+            inner = body if isinstance(body, _exp.Select) else body.find(_exp.Select)
+            if inner is not None:
+                cte_selects[cte.alias_or_name.lower()] = inner
+
     for projection in select.expressions:
-        for node in projection.walk():
-            is_division = isinstance(node, _exp.Div) or (
-                isinstance(node, _exp.Anonymous)
-                and str(node.this).upper() in _DIVISION_FUNCTIONS
-            )
-            # A division INSIDE an aggregate is a row-level expression, not a
-            # ratio: SUM(AmountCents / 100) is a money total with a unit
-            # conversion and a genuine 0 when empty. Only a division applied
-            # to the aggregated results — SUM(a) / SUM(b) — is a ratio.
-            if is_division and not _inside_aggregate(node, projection):
-                return True, None
+        if _projection_has_division(projection):
+            return True, None
+        # SPEC_117 S1C: a bare `Agg.Ratio` is a pass-through. Resolve it into
+        # the CTE's own projection and judge that.
+        target = _cte_projection_for(projection, cte_selects)
+        if target is not None and _projection_has_division(target):
+            return True, None
     return False, None
+
+
+def _projection_has_division(projection) -> bool:
+    """True when this projection contains a division that isn't row-level."""
+    for node in projection.walk():
+        is_division = isinstance(node, _exp.Div) or (
+            isinstance(node, _exp.Anonymous)
+            and str(node.this).upper() in _DIVISION_FUNCTIONS
+        )
+        # A division INSIDE an aggregate is a row-level expression, not a
+        # ratio: SUM(AmountCents / 100) is a money total with a unit
+        # conversion and a genuine 0 when empty. Only a division applied
+        # to the aggregated results — SUM(a) / SUM(b) — is a ratio.
+        if is_division and not _inside_aggregate(node, projection):
+            return True
+    return False
+
+
+def _cte_projection_for(projection, cte_selects: dict):
+    """The CTE projection a bare ``Alias.Column`` pass-through points at.
+
+    Returns ``None`` when the projection isn't a bare column reference, or when
+    it doesn't resolve to a CTE. A projection that computes anything itself is
+    judged on its own text, not on what it reads.
+
+    The projection is usually an ``Alias`` wrapping the column —
+    ``LineStats.ReturnRate AS ReturnRate`` parses as
+    ``Alias(Column(LineStats.ReturnRate))`` — so the alias is unwrapped first.
+    """
+    node = projection
+    if isinstance(node, _exp.Alias):
+        node = node.this
+    if not isinstance(node, _exp.Column):
+        return None
+    cte = cte_selects.get((node.table or "").lower())
+    if cte is None:
+        return None
+    column = node.name
+    for inner in cte.expressions:
+        if inner.alias_or_name == column:
+            return inner
+    return None
 
 
 def _inside_aggregate(node, boundary) -> bool:

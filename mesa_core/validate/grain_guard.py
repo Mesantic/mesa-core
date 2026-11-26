@@ -220,6 +220,101 @@ def _has_cross_row_aggregate(sql: str) -> bool:
     return False
 
 
+# ── SPEC_117 S1D: per-CTE collapse analysis ────────────────────────────────
+#
+# V2 moves the related entity out of the terminal FROM and into a CTE. The
+# whole-SQL collapse check above then answers the wrong question: one aggregate
+# anywhere marks EVERY join collapsed, so a metric with a collapsed CTE and an
+# uncollapsed one passed — the first CTE's SUM vouched for the second.
+#
+# The fix is per CTE: find the relations in each CTE's own FROM and JOINs,
+# decide "collapsed" from that CTE's own body, and only then ask whether the
+# CTE reaches the terminal select.
+
+def _split_ctes(sql: str) -> tuple[dict[str, str], str]:
+    """``({cte_name: body_sql}, terminal_sql)`` for a WITH-shaped query.
+
+    Returns ``({}, sql)`` when there is no WITH clause, so the caller can keep
+    the existing whole-SQL path byte-for-byte.
+
+    The split is textual and paren-balanced rather than sqlglot-based, because
+    this module must never raise: a parse failure here would turn a grain check
+    into a 500. A CTE body is the text between its own balanced parentheses.
+    """
+    m = re.search(r"(?is)\bwith\b", sql)
+    if not m:
+        return {}, sql
+
+    ctes: dict[str, str] = {}
+    i = m.end()
+    n = len(sql)
+    while i < n:
+        # CTE name, optionally with a column list: `Name (a, b) AS (`
+        name_m = re.match(r"\s*,?\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\([^)]*\)\s*)?as\s*\(",
+                          sql[i:], re.I)
+        if not name_m:
+            break
+        name = name_m.group(1)
+        open_idx = i + name_m.end() - 1
+        depth = 0
+        close_idx = -1
+        for j in range(open_idx, n):
+            ch = sql[j]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    close_idx = j
+                    break
+        if close_idx == -1:
+            break
+        ctes[name] = sql[open_idx + 1:close_idx]
+        i = close_idx + 1
+
+    if not ctes:
+        return {}, sql
+    return ctes, sql[i:]
+
+
+def _relations_in(fragment: str) -> set[str]:
+    """Every table name a SQL fragment reads, from its FROM and its JOINs.
+
+    Lowercased, last dot-segment only, so ``crm.orders`` and ``orders`` match
+    the same relationship. Jinja is stripped first so ``{{ ref('ClaimRaw') }}``
+    reads as ``ClaimRaw``.
+    """
+    clean = _strip_jinja_to_table_names(fragment)
+    names: set[str] = set()
+    for m in re.finditer(
+        r"(?i)\b(?:from|join)\s+([`\"']?)([\w.$-]+)\1", clean
+    ):
+        names.add(m.group(2).split(".")[-1].lower())
+    return names
+
+
+def _cte_is_collapsed(body: str, anchor_key: str | None) -> bool:
+    """True when a CTE's OWN body collapses to one row per join key.
+
+    Deliberately scoped to the body: an aggregate in a sibling CTE must not
+    count, which is the whole point of the per-CTE fix.
+    """
+    return (_has_cross_row_aggregate(body)
+            or _has_dedup_marker(body, anchor_key=anchor_key))
+
+
+def _cte_reaches_terminal(cte_name: str, terminal: str) -> bool:
+    """True when the terminal select reads this CTE.
+
+    A CTE that is never joined cannot multiply the anchor's rows, so it is not
+    a fan-out however uncollapsed it is.
+    """
+    return re.search(
+        rf"(?i)\b(?:from|join)\s+[`\"']?{re.escape(cte_name)}[`\"']?\b",
+        terminal,
+    ) is not None
+
+
 def _has_dedup_marker_syntax_only(sql: str) -> bool:
     """Syntax-only dedup detection (back-compat fallback for when anchor_key
     is not provided or sqlglot is unavailable). Returns True if SQL contains
@@ -472,9 +567,29 @@ def check_fanout_risk(
     # the entity alias, not the physical table).
     join_bare_lower = {name.lower().rsplit(".", 1)[-1] for name in join_targets}
 
+    # SPEC_117 S1D: per-CTE collapse analysis.
+    #
+    # The whole-SQL check below answers "does this SQL contain any collapse",
+    # which is the wrong question once V2 moves the related entity into a CTE:
+    # one aggregate anywhere marks every join collapsed. So when the SQL has a
+    # WITH clause, each CTE is judged on its own body, and only the CTEs that
+    # actually reach the terminal select can fan out.
+    ctes, terminal = _split_ctes(definition_sql)
+    uncollapsed_cte_relations: set[str] = set()
+    if ctes:
+        for cte_name, body in ctes.items():
+            if not _cte_reaches_terminal(cte_name, terminal):
+                continue
+            if _cte_is_collapsed(body, anchor_identity_column):
+                continue
+            uncollapsed_cte_relations |= _relations_in(body)
+
     has_aggregate = _has_cross_row_aggregate(definition_sql)
     has_dedup = _has_dedup_marker(definition_sql, anchor_key=anchor_identity_column)
-    collapsed = has_aggregate or has_dedup
+    # With CTEs present, the whole-file collapse is NOT sufficient — a collapse
+    # in one CTE must not excuse a fan-out in another. Without CTEs, keep the
+    # existing behaviour byte-for-byte.
+    collapsed = (has_aggregate or has_dedup) if not ctes else False
 
     findings: list[FanoutFinding] = []
     seen: set[str] = set()  # avoid duplicate findings for the same relationship
@@ -487,6 +602,13 @@ def check_fanout_risk(
             or table_bare in join_bare_lower
             or entity_name_lower in join_names_lower
         )
+        # A risky entity read through an uncollapsed CTE that reaches the
+        # terminal select fans out exactly as a terminal join would.
+        if not matches and ctes:
+            matches = (
+                table_bare in uncollapsed_cte_relations
+                or entity_name_lower in uncollapsed_cte_relations
+            )
         if not matches:
             continue
         if collapsed:
