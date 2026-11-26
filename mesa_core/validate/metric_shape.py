@@ -318,6 +318,36 @@ def _column_ref(col) -> str:
     return col.sql(dialect="")
 
 
+# Wrappers that don't change what a value *is* — a cast to the key's own type,
+# or the VARIANT extraction that reads a key out of a struct. A join key on
+# either side of one of these is still a key equality, not a filter.
+_TRANSPARENT_KEY_WRAPPERS = (_exp.Cast, _exp.TryCast)
+
+
+def _as_key_column(node):
+    """The column a join-key expression resolves to, or ``None``.
+
+    A Snowflake system-key read is ``Customer.SystemIds:CustomerKey::VARCHAR``,
+    which sqlglot parses as ``Cast(JSONExtract(Column))`` — not a bare
+    ``Column``. Requiring a bare column on both sides of the ``=`` therefore
+    classified every correct Snowflake V2 join as a filter, and METRIC-001
+    fired on the exact shape the spec requires.
+
+    So unwrap the transparent wrappers first: a cast, and the JSON/VARIANT
+    extraction that reads a key out of a struct. What's left has to be a
+    column for this to be a key equality.
+    """
+    while node is not None:
+        if isinstance(node, _TRANSPARENT_KEY_WRAPPERS):
+            node = node.this
+            continue
+        if isinstance(node, _exp.JSONExtract):
+            node = node.this
+            continue
+        break
+    return node if isinstance(node, _exp.Column) else None
+
+
 def _split_conjuncts(node) -> list:
     """Flatten ``a AND b AND c`` into [a, b, c]."""
     if node is None:
@@ -333,11 +363,15 @@ def _is_key_equality(node) -> bool:
     A literal on either side is a filter, not a join key: ``ON a.k = b.k AND
     b.segment = 'X'`` has one key equality and one filter, and the filter is
     the thing METRIC-001 exists to catch.
+
+    A cast or a VARIANT extraction around a column is transparent — see
+    :func:`_as_key_column`. Without that, every Snowflake key read
+    (``A.SystemIds:K::VARCHAR``) reads as a filter.
     """
     if not isinstance(node, _exp.EQ):
         return False
-    left, right = node.this, node.expression
-    return isinstance(left, _exp.Column) and isinstance(right, _exp.Column)
+    return (_as_key_column(node.this) is not None
+            and _as_key_column(node.expression) is not None)
 
 
 def _terminal_join_facts(select) -> tuple[tuple[tuple[str, str], ...],

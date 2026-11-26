@@ -560,6 +560,22 @@ def verify_raw_contract(
                 "Joining your OWN source tables is unlimited — this is only "
                 "about resolving a different entity."
             ),
+            corrected_snippet=(
+                "-- Drop the join. Carry the key as-is inside SystemIds.\n"
+                "SELECT\n"
+                "  <canonical_hash_of_own_key> AS ID\n"
+                "  , <own_columns>\n"
+                "  , { 'CustomerKey': <source_column> } AS SystemIds\n"
+                "FROM {{ source('<system>', '<table>') }} AS <alias>\n"
+                "-- The join to the other entity moves to the metric or view:\n"
+                "--   WITH OtherByKey AS (\n"
+                "--     SELECT Other.SystemIds.CustomerKey AS CustomerKey, ...\n"
+                "--     FROM {{ ref('raw_other') }} AS Other GROUP BY 1\n"
+                "--   )\n"
+                "--   SELECT ... FROM {{ ref('raw_this') }} AS This\n"
+                "--   LEFT JOIN OtherByKey\n"
+                "--     ON OtherByKey.CustomerKey = This.SystemIds.CustomerKey"
+            ),
         ))
 
     # -- Foreign hash (BLOCK) — SPEC_114 STRUCT-008 ----------------------------
@@ -582,6 +598,17 @@ def verify_raw_contract(
                 "system key as-is instead and join on it at the point of need. "
                 "If it identifies this entity's own child rows inside a nested "
                 "array, keep it and record why in the doctrine header."
+            ),
+            corrected_snippet=(
+                "-- Replace the hash with the key carried as-is.\n"
+                "-- Before:\n"
+                "--   , TO_BASE64(SHA256(CAST(O.customer_id AS STRING))) AS CustomerID\n"
+                "-- After:\n"
+                "  , { 'CustomerKey': O.customer_id } AS SystemIds\n"
+                "-- The key is never hashed: a hash can't be joined on a key the\n"
+                "-- other side carries, and it hides which source column it came\n"
+                "-- from. If this hash identifies this entity's OWN child rows\n"
+                "-- inside a nested array, keep it and say why in the header."
             ),
         ))
 
