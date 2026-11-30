@@ -4,6 +4,8 @@ All notable changes to mesa-core are recorded here. Newest first.
 
 ## Unreleased
 
+## [0.4.0] — 2026-11-29
+
 ### Fixed — `mesa learn` lessons and packaging
 
 - Lesson 1 gains a live second trap: a join fan-out over orders × items × payments.
