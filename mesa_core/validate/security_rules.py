@@ -245,8 +245,51 @@ def scan_divide_by_zero(sql: str) -> list[SecFinding]:
 # ── MESA-SEC-005: No LEFT/RIGHT JOIN to ref() in metric layer ───────────────
 
 
+def _cte_spans(sql: str) -> list[tuple[int, int]]:
+    """Character spans of every CTE body in a WITH-shaped query.
+
+    Textual and paren-balanced, never raising: a parse failure here must not
+    turn a security scan into a 500. Returns ``[]`` when there is no WITH.
+    """
+    m = re.search(r"(?is)\bwith\b", sql)
+    if not m:
+        return []
+    spans: list[tuple[int, int]] = []
+    i, n = m.end(), len(sql)
+    while i < n:
+        name_m = re.match(
+            r"\s*,?\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\([^)]*\)\s*)?as\s*\(",
+            sql[i:], re.I)
+        if not name_m:
+            break
+        open_idx = i + name_m.end() - 1
+        depth, close_idx = 0, -1
+        for j in range(open_idx, n):
+            if sql[j] == "(":
+                depth += 1
+            elif sql[j] == ")":
+                depth -= 1
+                if depth == 0:
+                    close_idx = j
+                    break
+        if close_idx == -1:
+            break
+        spans.append((open_idx, close_idx))
+        i = close_idx + 1
+    return spans
+
+
 def scan_metric_left_join(sql: str, is_metric_layer: bool = True) -> list[SecFinding]:
-    """Check for LEFT/RIGHT JOIN to ref() in metric layer. Blocking."""
+    """Check for LEFT/RIGHT JOIN to ref() in the metric layer's terminal select.
+
+    The rule guards the terminal select: a metric LEFT JOINing another metric
+    there turns a missing row into NULLs in the output. A LEFT JOIN to a ref()
+    *inside a CTE* is the SPEC_117 V2 shape — the other entity's raw is read
+    through a CTE and LEFT JOINed there to preserve the original metric's null
+    behaviour — so it is not a finding. A raw in the terminal FROM is
+    METRIC-001's job, but the join is still a LEFT JOIN to a ref() and still
+    fires here.
+    """
     findings: list[SecFinding] = []
 
     if not is_metric_layer:
@@ -257,17 +300,22 @@ def scan_metric_left_join(sql: str, is_metric_layer: bool = True) -> list[SecFin
         r"\{\{\s*ref\(\s*['\"][\w]+['\"]\s*\)\s*\}\}",
         re.IGNORECASE,
     )
+    spans = _cte_spans(sql)
 
     for match in pattern.finditer(sql):
+        if any(start < match.start() < end for start, end in spans):
+            continue
         findings.append(SecFinding(
             rule_code="MESA-SEC-005",
             rule_name="No LEFT/RIGHT JOIN to ref() in metric layer",
             severity="blocking",
             message=(
-                f"{match.group(1).upper()} to ref() detected. "
-                f"Metric-to-metric joins must use INNER JOIN (plain JOIN). "
-                f"LEFT JOIN hides missing rows as NULLs. If you need a zero-fill pattern, "
-                f"join to a local CTE, not directly to a ref()."
+                f"{match.group(1).upper()} to ref() detected in the terminal "
+                f"select. Metric-to-metric joins must use INNER JOIN (plain "
+                f"JOIN). LEFT JOIN hides missing rows as NULLs. If you need a "
+                f"zero-fill pattern, join to a local CTE, not directly to a "
+                f"ref(). A LEFT JOIN to a ref() inside a CTE is allowed — that "
+                f"is the V2 cross-entity shape."
             ),
             match_text=match.group(0),
         ))
