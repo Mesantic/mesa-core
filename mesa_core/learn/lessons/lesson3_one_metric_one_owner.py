@@ -134,7 +134,7 @@ LEFT JOIN lifetime_value ltv ON c.customer_id = ltv.customer_id;
     ctx.echo("  • Impossible to audit one metric's change history")
     ctx.echo("")
     ctx.echo(ctx.style("MESA WAY (one file per metric):", fg="green"))
-    ctx.echo("  • Retention = one file = TotalRevenue.sql")
+    ctx.echo("  • Total revenue = one file = TotalRevenue.sql")
     ctx.echo("  • `git log TotalRevenue.sql` shows ONLY changes to this metric")
     ctx.echo("  • Owner in the file header")
     ctx.echo("  • Point at a line, name the owner — impossible with a Tableau calc")

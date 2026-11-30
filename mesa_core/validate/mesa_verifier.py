@@ -358,9 +358,18 @@ def _find_cross_entity_joins(sql: str, own_entity: str | None,
     """Return the other-entity raw models this SQL reads, if any.
 
     ``own_entity`` is the entity this model defines. A reference to its OWN raw
-    (a self-join, or a ref to its own generated wide) is not a finding. When
-    ``own_entity`` is None the caller doesn't know the entity name, so every
-    other-entity reference is reported.
+    (a self-join, or a ref to its own generated wide) is not a finding.
+
+    How "another entity" is decided depends on the shape of the reference
+    (SPEC_120). A name prefix is not evidence that a table is a mesa model:
+
+    * ``{{ ref('X') }}`` — a ref() names a model in the project by definition,
+      so the naming convention is a fair reading. The registry wins when it has
+      ``X``; otherwise fall back to :func:`entity_of_raw_model`.
+    * A bare path (``db.schema.table``, ``\\`project.dataset.table\\```, or a
+      bare ``table``) — the registry is the ONLY source. A source table called
+      ``raw_customers`` is a source table; nothing in the SQL says it's a mesa
+      model, so it isn't a finding. Not in the registry means not a mesa model.
 
     ``entity_registry`` maps a model name to the entity it defines, for models
     whose name doesn't follow the ``<Entity>Raw`` / ``raw_<entity>`` convention.
@@ -368,21 +377,31 @@ def _find_cross_entity_joins(sql: str, own_entity: str | None,
     staging model, a renamed raw — resolves to no entity and the cross-entity
     read goes unreported. The registry is the caller's loaded project, so the
     answer comes from lineage rather than from a name suffix.
+
+    When ``entity_registry`` is None the caller doesn't know the project, so a
+    bare path is not reported. That is deliberate: this is a BLOCKING rule, and
+    the conservative direction for a blocking rule is to stay quiet when you
+    can't tell. A ``ref()`` is still reported, because a ref() is a model
+    reference whether or not the caller loaded the project.
     """
     hits: list[str] = []
     registry = {k.lower(): v for k, v in (entity_registry or {}).items()}
     for m in _OTHER_ENTITY_REF_RE.finditer(sql):
+        is_ref = m.group("ref") is not None
         target = m.group("ref") or m.group("path") or ""
         # Strip a warehouse path down to its last segment.
         target = target.rsplit(".", 1)[-1].strip("`\"'")
         other = None
-        if registry:
-            # Prefer explicit project lineage over naming heuristics.
-            registered = registry.get(target.lower())
-            if registered is not None:
-                other = norm(registered)
-        if other is None:
+        # Prefer explicit project lineage over naming heuristics.
+        registered = registry.get(target.lower())
+        if registered is not None:
+            other = norm(registered)
+        elif is_ref:
+            # A ref() is a model reference, so the naming convention applies.
             other = _entity_name_from_model(target)
+        else:
+            # A bare path is a mesa model only when the project says it is.
+            continue
         if other is None:
             continue
         if own_entity and other.lower() == norm(own_entity):

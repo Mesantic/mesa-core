@@ -48,7 +48,7 @@ RAW LAYER (Tier 1)        →  METRIC LAYER (Tier 2)  →  WIDE LAYER (Tier 3)  
 | `mesa evaluate` | the advisory health scorecard — grades every entity, never fails a build by default (`--strict` to gate, `--json` for CI) |
 | `mesa fmt` | run the MESA formatter, rewriting files |
 | `mesa lint` | formatter check-mode (CI gate, non-zero exit on violation) |
-| `mesa learn` | the guided tutorial (coming soon) |
+| `mesa learn` | the guided ~20-minute tutorial |
 
 ## Cross-warehouse portability
 

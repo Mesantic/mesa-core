@@ -4,6 +4,52 @@ All notable changes to mesa-core are recorded here. Newest first.
 
 ## Unreleased
 
+### Fixed — `mesa learn` lessons and packaging
+
+- Lesson 1 gains a live second trap: a join fan-out over orders × items × payments.
+  Numbers are queried from a synthetic DuckDB seed (`fanout_data.sql`) at runtime, not
+  hand-typed.
+- Lesson 2's BLOCK message now comes from the real `validate_metric_sql` call, so a
+  rule change that isn't reflected in the lesson fails the test suite.
+- Lesson 3: "Retention = one file = TotalRevenue.sql" corrected to
+  "Total revenue = one file = TotalRevenue.sql".
+- README: `mesa learn` marked as working, not "coming soon".
+- `pyproject.toml` and `MANIFEST.in`: the tutorial fixture (seed SQL, model files) is
+  now included in built packages so `mesa learn` works after a `pip install`.
+
+### Fixed — a source table named `raw_*` is not another entity (SPEC_120)
+
+**What was wrong.** `verify_raw_contract` blocked correct code. `_OTHER_ENTITY_REF_RE`
+matches any table name after `FROM`/`JOIN`, and `_find_cross_entity_joins` then asked
+`entity_of_raw_model`, which reads the **name**. So a source table called
+`raw_customers` resolved to an entity called `customers`, which wasn't the model's own
+entity, and the model came back `contradicted` with a blocking
+`MESA_RAW_CROSS_ENTITY_JOIN`. Two governance tests failed on it, and both were right to
+fail — the SQL was correct.
+
+**The correction.** A bare table path counts as another entity's raw **only** when the
+caller's project says it is. A `ref()` keeps the name-based reading, because a `ref()`
+names a model in the project by definition.
+
+| Reference shape | How "another entity" is decided |
+|---|---|
+| `{{ ref('X') }}` | Registry first. If the registry has `X`, use it. If not, fall back to `entity_of_raw_model(X)`. |
+| Bare path (`db.schema.table`, `` `project.dataset.table` ``, `table`) | Registry **only**. Not in the registry means not a mesa model, so not a finding. |
+| `entity_registry is None` | A bare path is not reported. A `ref()` still is. |
+
+That last row is a deliberate behavior change. `None` used to mean "report everything,"
+which is exactly what produced the false positive. For a **blocking** rule, staying quiet
+when you can't tell is the right direction — and the callers that have the project
+(`build.validate`, the scorecard, the guided preview) pass the registry.
+
+`_find_foreign_hashes` is untouched. A second hash in a raw model is still a finding
+regardless of naming.
+
+**What to watch.** A real cross-entity join in a project whose models don't follow the
+naming convention, reached through a caller that doesn't pass a registry, now goes
+unreported. The mitigation is the registry, not a name suffix. If you call
+`verify_raw_contract` on raw SQL and you have the project, pass `entity_registry`.
+
 ### Fixed — ratios stop zero-filling (SPEC_101 Slice 1b)
 
 **What was wrong.** A rate with no rows was being filled with `0`. That reads as

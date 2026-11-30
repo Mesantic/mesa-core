@@ -94,6 +94,49 @@ def test_lesson1_mesa_hashed_id_prevents_collision(tmp_path):
     conn.close()
 
 
+def test_lesson1_fanout_naive_join_overstates_and_cte_is_correct(tmp_path):
+    """Lesson 1 second trap: naive items+payments join overstates revenue; the CTE shape does not."""
+    from mesa_core.learn.lessons.lesson1_fat_finger_join import (
+        FANOUT_CTE_REVENUE_SQL,
+        FANOUT_NAIVE_REVENUE_SQL,
+        FANOUT_TRUE_REVENUE_SQL,
+        _setup_database,
+    )
+
+    fixture_dir = Path(__file__).parent.parent / "mesa_core" / "learn" / "fixture"
+    ctx = LessonContext(fixture_dir, tmp_path)
+    _setup_database(ctx)
+
+    conn = duckdb.connect(str(ctx.db_path))
+    true_total = conn.execute(FANOUT_TRUE_REVENUE_SQL).fetchone()[0]
+    naive_total = conn.execute(FANOUT_NAIVE_REVENUE_SQL).fetchone()[0]
+    cte_total = conn.execute(FANOUT_CTE_REVENUE_SQL).fetchone()[0]
+    conn.close()
+
+    assert naive_total > true_total, "naive join must overstate revenue"
+    assert cte_total == true_total, "CTE shape must reproduce the true total"
+
+
+def test_lesson1_setup_adds_fanout_tables_to_an_older_db(tmp_path):
+    """A tutorial.duckdb created before the fan-out seed existed gets the tables on the next run."""
+    from mesa_core.learn.lessons.lesson1_fat_finger_join import _setup_database
+
+    fixture_dir = Path(__file__).parent.parent / "mesa_core" / "learn" / "fixture"
+    ctx = LessonContext(fixture_dir, tmp_path)
+
+    conn = duckdb.connect(str(ctx.db_path))
+    conn.execute((fixture_dir / "seeds" / "tutorial_data.sql").read_text())
+    conn.close()
+
+    _setup_database(ctx)
+    _setup_database(ctx)  # second call must be a no-op, not a duplicate-key error
+
+    conn = duckdb.connect(str(ctx.db_path))
+    n = conn.execute("SELECT COUNT(*) FROM fanout_orders").fetchone()[0]
+    conn.close()
+    assert n == 166
+
+
 def test_lesson1_vocabulary_present():
     """Lesson 1: vocabulary terms 'IS vs MEANS', 'fat-finger join', 'hashed identity' appear."""
     # Run lesson and capture output
@@ -167,6 +210,34 @@ def test_lesson2_vocabulary_present():
     assert "explicit" in output.lower()
     assert "SELECT *" in output or "select *" in output.lower()
     assert "fail loud" in output.lower() or "loudly" in output.lower()
+
+
+def test_lesson2_block_text_comes_from_real_validator():
+    """Lesson 2: the BLOCK message must be the validator's own text, not a hand-written copy."""
+    import io
+    from unittest.mock import patch
+
+    from mesa_core.validate.core_rules import CORE_RULES
+
+    fixture_dir = Path(__file__).parent.parent / "mesa_core" / "learn" / "fixture"
+    tmp = Path("/tmp/mesa_learn_test")
+    tmp.mkdir(exist_ok=True)
+    ctx = LessonContext(fixture_dir, tmp)
+
+    from mesa_core.learn.lessons.lesson1_fat_finger_join import _setup_database
+    _setup_database(ctx)
+
+    ctx.pause = lambda msg="": None
+
+    captured = io.StringIO()
+    with patch('sys.stdout', captured):
+        lesson2_silent_schema_change.run(ctx)
+
+    output = captured.getvalue()
+    rule = CORE_RULES["MESA-CORE-002"]
+
+    assert "MESA-CORE-002" in output
+    assert rule["error_message"] in output
 
 
 def test_lesson3_messy_query_has_no_clear_owner():

@@ -47,7 +47,13 @@ def test_cross_entity_ref_fires():
 
 
 def test_cross_entity_join_fires():
-    """Golden positive: a raw model joins another entity's raw by warehouse path."""
+    """Golden positive: a raw model joins another entity's raw by warehouse path.
+
+    SPEC_120: a bare warehouse path is decided by the caller's registry, not by
+    the name. The SQL is unchanged — the caller now supplies the project that
+    says ``proj.semantic.CustomerRaw`` is the Customer entity, which is the
+    lineage fact the finding was always meant to rest on.
+    """
     sql = (
         "SELECT\n"
         "  TO_BASE64(SHA256(CAST(E.event_id AS STRING))) AS ID\n"
@@ -56,7 +62,12 @@ def test_cross_entity_join_fires():
         "LEFT JOIN `proj.semantic.CustomerRaw` AS C\n"
         "  ON E.customer_id = C.SystemIds.CustomerId\n"
     )
-    assert CODE_CROSS_ENTITY_JOIN in _codes(sql, entity_name="OrderEvent")
+    result = verify_raw_contract(
+        sql,
+        entity_name="OrderEvent",
+        entity_registry={"CustomerRaw": "Customer"},
+    )
+    assert CODE_CROSS_ENTITY_JOIN in {f.code for f in result.findings}
 
 
 def test_carrying_the_system_key_passes():
@@ -158,6 +169,177 @@ def test_non_conventional_self_name_skips_with_registry():
         entity_registry={"orderevent_semantic_raw": "OrderEvent"},
     )
     assert CODE_CROSS_ENTITY_JOIN not in {f.code for f in result.findings}
+
+
+# ── SPEC_120: a bare table path is decided by the registry, not the name ────
+#
+# A source table called `raw_customers` is a source table. Nothing in the SQL
+# says it's a mesa model, so a name prefix can't decide that it is. A bare path
+# counts as another entity's raw only when the caller's project says so. A
+# `ref()` keeps the name-based reading, because a ref() names a model in the
+# project by definition.
+
+def test_bare_source_table_named_raw_is_not_a_finding():
+    """`FROM source.raw_customers` with no registry is a source read, not a join."""
+    sql = (
+        "SELECT\n"
+        "  TO_BASE64(SHA256(CAST(source_id AS STRING))) AS ID\n"
+        "  , source_id\n"
+        "FROM source.raw_customers\n"
+    )
+    assert CODE_CROSS_ENTITY_JOIN not in _codes(sql, entity_name="Customer")
+
+
+def test_bare_backticked_path_named_raw_is_not_a_finding():
+    """``FROM `project.dataset.raw_x` `` with no registry is a source read."""
+    sql = (
+        "SELECT\n"
+        "  TO_BASE64(SHA256(CAST(x.Id AS STRING))) AS ID\n"
+        "  , x.flag AS Flag\n"
+        "FROM `project.dataset.raw_x` AS x\n"
+    )
+    assert CODE_CROSS_ENTITY_JOIN not in _codes(sql, entity_name="Order")
+
+
+def test_bare_table_named_raw_is_not_a_finding_without_a_registry():
+    """`FROM raw_order` with no registry: the caller can't say it's a mesa model."""
+    sql = (
+        "SELECT\n"
+        "  TO_BASE64(SHA256(CAST(O.order_id AS STRING))) AS ID\n"
+        "FROM raw_order AS O\n"
+    )
+    assert CODE_CROSS_ENTITY_JOIN not in _codes(sql, entity_name="Customer")
+
+
+def test_bare_table_in_the_registry_is_a_finding():
+    """The registry says `raw_order` is the Order entity, so this is a finding."""
+    sql = (
+        "SELECT\n"
+        "  TO_BASE64(SHA256(CAST(C.customer_id AS STRING))) AS ID\n"
+        "  , O.order_total AS OrderTotal\n"
+        "FROM raw_customer AS C\n"
+        "LEFT JOIN raw_order AS O ON O.customer_id = C.customer_id\n"
+    )
+    result = verify_raw_contract(
+        sql,
+        entity_name="Customer",
+        entity_registry={"raw_order": "Order"},
+    )
+    hits = [f for f in result.findings if f.code == CODE_CROSS_ENTITY_JOIN]
+    assert hits, "a registered other-entity raw must be reported"
+    assert "raw_order" in hits[0].message
+
+
+def test_bare_table_in_the_registry_as_own_entity_is_not_a_finding():
+    """The registry says `raw_order` is the Order entity and this model IS Order."""
+    sql = (
+        "SELECT\n"
+        "  TO_BASE64(SHA256(CAST(O.order_id AS STRING))) AS ID\n"
+        "  , P.prior_total AS PriorTotal\n"
+        "FROM raw_order AS O\n"
+        "LEFT JOIN raw_order AS P ON P.order_id = O.prior_order_id\n"
+    )
+    result = verify_raw_contract(
+        sql,
+        entity_name="Order",
+        entity_registry={"raw_order": "Order"},
+    )
+    assert CODE_CROSS_ENTITY_JOIN not in {f.code for f in result.findings}
+
+
+def test_ref_without_a_registry_still_reads_the_name():
+    """A ref() names a model in the project, so the naming convention is fair."""
+    sql = (
+        "SELECT\n"
+        "  TO_BASE64(SHA256(CAST(C.customer_id AS STRING))) AS ID\n"
+        "  , O.order_total AS OrderTotal\n"
+        "FROM {{ ref('CustomerRaw') }} AS C\n"
+        "LEFT JOIN {{ ref('OrderRaw') }} AS O ON O.customer_id = C.customer_id\n"
+    )
+    assert CODE_CROSS_ENTITY_JOIN in _codes(sql, entity_name="Customer")
+
+
+def test_ref_to_own_entity_is_not_a_finding():
+    """A ref() to this model's own raw is a self-reference, not a finding."""
+    sql = (
+        "SELECT\n"
+        "  TO_BASE64(SHA256(CAST(O.order_id AS STRING))) AS ID\n"
+        "  , P.prior_total AS PriorTotal\n"
+        "FROM {{ ref('OrderRaw') }} AS O\n"
+        "LEFT JOIN {{ ref('OrderRaw') }} AS P ON P.order_id = O.prior_order_id\n"
+    )
+    assert CODE_CROSS_ENTITY_JOIN not in _codes(sql, entity_name="Order")
+
+
+def test_bare_join_resolved_by_the_registry_is_a_finding():
+    """`JOIN raw_policy` where the registry says Policy, from an Order model."""
+    sql = (
+        "SELECT\n"
+        "  TO_BASE64(SHA256(CAST(O.order_id AS STRING))) AS ID\n"
+        "  , P.policy_number AS PolicyNumber\n"
+        "FROM raw_order AS O\n"
+        "LEFT JOIN raw_policy AS P ON P.policy_id = O.policy_id\n"
+    )
+    result = verify_raw_contract(
+        sql,
+        entity_name="Order",
+        entity_registry={"raw_policy": "Policy"},
+    )
+    hits = [f for f in result.findings if f.code == CODE_CROSS_ENTITY_JOIN]
+    assert hits, "a registered other-entity raw must be reported"
+    assert "raw_policy" in hits[0].message
+
+
+def test_bare_table_without_a_raw_prefix_is_unchanged():
+    """`FROM customers` was never a finding and still isn't."""
+    sql = (
+        "SELECT\n"
+        "  TO_BASE64(SHA256(CAST(C.customer_id AS STRING))) AS ID\n"
+        "FROM customers AS C\n"
+    )
+    assert CODE_CROSS_ENTITY_JOIN not in _codes(sql, entity_name="Customer")
+
+
+# ── SPEC_120: the two governance SQL strings, verbatim ─────────────────────
+#
+# These are the exact strings from the two governance tests that were failing.
+# They're copied here so mesa-core proves the fix on its own, without needing
+# the governance suite to run.
+
+_GOVERNANCE_P31_SQL = """
+        SELECT
+            TO_BASE64(SHA256(CONCAT(source_id, source_type))) AS ID,
+            source_id,
+            source_type,
+            customer_name,
+            customer_email,
+            CURRENT_TIMESTAMP() AS _loaded_at
+        FROM source.raw_customers
+        """
+
+_GOVERNANCE_TRANSFORM_ONLY_SQL = """\
+SELECT
+    TO_BASE64(SHA256(CAST(x.Id AS STRING))) AS ID,
+    IF(x.flag = true, 1, 0) AS FlagInt,
+    SAFE_CAST(x.ts AS TIMESTAMP) AS EventTs,
+    CASE WHEN x.status = 'active' THEN 'A' ELSE 'I' END AS StatusCode,
+    COALESCE(x.region, 'UNKNOWN') AS Region,
+    ROW_NUMBER() OVER (PARTITION BY x.Id ORDER BY x.updated_at DESC) AS rn
+FROM `project.dataset.raw_x` AS x
+"""
+
+
+def test_governance_p31_sql_is_verified():
+    """`FROM source.raw_customers` must come back verified, not contradicted."""
+    vr = verify_raw_contract(_GOVERNANCE_P31_SQL, "ID")
+    assert vr.status == "verified", [f.code for f in vr.findings]
+    assert not vr.blocking_findings()
+
+
+def test_governance_transform_only_sql_is_not_blocked():
+    """``FROM `project.dataset.raw_x` `` must not produce a blocking finding."""
+    vr = verify_raw_contract(_GOVERNANCE_TRANSFORM_ONLY_SQL, "ID")
+    assert not vr.blocking_findings(), [f.code for f in vr.findings]
 
 
 # ── STRUCT-008: a raw model hashes something that isn't its own ID ──────────

@@ -118,6 +118,16 @@ def run(ctx: LessonContext) -> None:
     ctx.echo("")
     ctx.echo("Two DIFFERENT hashes. Two DIFFERENT customers. No collision possible.")
     ctx.echo("")
+
+    ctx.pause()
+
+    # ─── SECOND TRAP: join fan-out (same family of silent error) ──────────────
+    _run_fanout_trap(ctx)
+    
+    ctx.pause()
+    
+    # ─── SECOND TRAP: join fan-out (same family of silent error) ───────────────────
+    _run_fanout_trap(ctx)
     
     ctx.pause()
     
@@ -156,12 +166,87 @@ def run(ctx: LessonContext) -> None:
     ctx.echo("")
 
 
+FANOUT_TRUE_REVENUE_SQL = "SELECT SUM(price) FROM fanout_order_items"
+
+FANOUT_NAIVE_REVENUE_SQL = """
+SELECT SUM(i.price)
+FROM fanout_orders AS o
+JOIN fanout_order_items    AS i ON i.order_id = o.order_id
+JOIN fanout_order_payments AS p ON p.order_id = o.order_id
+"""
+
+# The MESA shape: the second entity is reduced to the anchor's grain inside a CTE
+# BEFORE it is joined, so it can never multiply the anchor's rows.
+FANOUT_CTE_REVENUE_SQL = """
+WITH item_revenue AS (
+    SELECT order_id, SUM(price) AS revenue
+    FROM fanout_order_items
+    GROUP BY order_id
+),
+payment_count AS (
+    SELECT order_id, COUNT(*) AS payments
+    FROM fanout_order_payments
+    GROUP BY order_id
+)
+SELECT SUM(r.revenue)
+FROM fanout_orders AS o
+JOIN item_revenue  AS r ON r.order_id = o.order_id
+JOIN payment_count AS c ON c.order_id = o.order_id
+"""
+
+
+def _run_fanout_trap(ctx: LessonContext) -> None:
+    """Second trap: joining two child tables to one parent multiplies rows. Numbers are queried live."""
+    conn = duckdb.connect(str(ctx.db_path))
+    true_total = conn.execute(FANOUT_TRUE_REVENUE_SQL).fetchone()[0]
+    naive_total = conn.execute(FANOUT_NAIVE_REVENUE_SQL).fetchone()[0]
+    cte_total = conn.execute(FANOUT_CTE_REVENUE_SQL).fetchone()[0]
+    conn.close()
+    
+    overstated = naive_total - true_total
+    pct = (overstated / true_total) * 100
+    
+    ctx.echo("")
+    ctx.echo(ctx.style("A SECOND TRAP, SAME FAMILY:", fg="red", bold=True))
+    ctx.echo("")
+    ctx.echo("An order can have many item rows AND many payment rows. Join both to the")
+    ctx.echo("order and every item row is repeated once per payment. Every row is")
+    ctx.echo("correct. The total is not.")
+    ctx.echo("")
+    ctx.echo(ctx.style("Naive join (orders + items + payments):", fg="yellow"))
+    ctx.echo(FANOUT_NAIVE_REVENUE_SQL)
+    ctx.echo(f"  true revenue (items only) : ${true_total:,.2f}")
+    ctx.echo(f"  naive joined revenue      : ${naive_total:,.2f}")
+    ctx.echo(ctx.style(
+        f"  overstated by             : ${overstated:,.2f} ({pct:.1f}%)", fg="red", bold=True))
+    ctx.echo("")
+    ctx.echo("Most orders are plain, so the error hides in a few. Nothing errors out.")
+    ctx.echo("")
+    ctx.echo(ctx.style("The MESA shape — reduce each entity to the order's grain in a CTE first:", fg="green"))
+    ctx.echo(FANOUT_CTE_REVENUE_SQL)
+    ctx.echo(f"  revenue via CTEs          : ${cte_total:,.2f}")
+    ctx.echo("")
+    ctx.echo("Same tables, correct total. A metric reads a second entity only through a CTE")
+    ctx.echo("that returns one row per anchor — that is what keeps the grain intact.")
+    ctx.echo("")
+
+
+def _ensure_fanout_tables(ctx: LessonContext) -> None:
+    """Load the synthetic fan-out seed once; safe on a DuckDB file created before it existed."""
+    conn = duckdb.connect(str(ctx.db_path))
+    exists = conn.execute(
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'fanout_orders'"
+    ).fetchone()[0]
+    if not exists:
+        conn.execute((ctx.fixture_dir / "seeds" / "fanout_data.sql").read_text())
+    conn.close()
+
+
 def _setup_database(ctx: LessonContext) -> None:
     """Load the tutorial seed data into DuckDB."""
-    if ctx.db_path.exists():
-        return  # already loaded
-    
-    seed_sql = ctx.fixture_dir / "seeds" / "tutorial_data.sql"
-    conn = duckdb.connect(str(ctx.db_path))
-    conn.execute(seed_sql.read_text())
-    conn.close()
+    if not ctx.db_path.exists():
+        seed_sql = ctx.fixture_dir / "seeds" / "tutorial_data.sql"
+        conn = duckdb.connect(str(ctx.db_path))
+        conn.execute(seed_sql.read_text())
+        conn.close()
+    _ensure_fanout_tables(ctx)

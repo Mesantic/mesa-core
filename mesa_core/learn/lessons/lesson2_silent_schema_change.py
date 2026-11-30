@@ -88,12 +88,21 @@ def run(ctx: LessonContext) -> None:
     ctx.echo("MESA's explicit-column contract means every column is listed individually.")
     ctx.echo("Never `SELECT *` — not even as a convenience during development.")
     ctx.echo("")
-    ctx.echo("If the schema changes, MESA's validator catches it and fails LOUDLY:")
+    ctx.echo("Here is a metric written the old way, with `SELECT *`. We hand it to")
+    ctx.echo("MESA's real validator and print exactly what it says — fails LOUDLY:")
     ctx.echo("")
-    ctx.echo(ctx.style("  [BLOCK] MESA-CORE-002: No SELECT *", fg="red", bold=True))
-    ctx.echo("  Column 'tier' was added to salesforce_customers, but the")
-    ctx.echo("  raw entity CustomerRaw.sql does not reference it explicitly.")
-    ctx.echo("  Either add it to the SELECT list or document why it's excluded.")
+
+    from mesa_core.validate.core_rules import validate_metric_sql
+
+    star_metric_sql = "SELECT * FROM salesforce_customers"
+    ctx.echo(ctx.style(f"  {star_metric_sql}", fg="yellow"))
+    ctx.echo("")
+
+    violations = validate_metric_sql(star_metric_sql, "Customer", "ID")
+    star_violations = [v for v in violations if v.rule_code == "MESA-CORE-002"]
+    for v in star_violations:
+        ctx.echo(ctx.style(f"  [BLOCK] {v.rule_code}: {v.rule_name}", fg="red", bold=True))
+        ctx.echo(f"  {v.error_message}")
     ctx.echo("")
     ctx.echo("The failure has YOUR name on it now — in the terminal, in CI, before")
     ctx.echo("the change ships. Not in a dashboard three weeks later.")
