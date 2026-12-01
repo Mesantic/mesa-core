@@ -8,25 +8,28 @@ The statements are the appendix section 3.6 six, written once. Each zoo's
 """
 from __future__ import annotations
 
+import pytest
+
 from mesa_core.validate.badkeys import (
     BIGQUERY,
     DUCKDB,
     REDSHIFT,
     SNOWFLAKE,
-    Dialect,
     compare_multisets,
+    copy_statements,
     mutations,
     row_multiset_sql,
+    scratch_of,
 )
 
-__all__ = [
-    "Dialect", "DUCKDB", "BIGQUERY", "SNOWFLAKE", "REDSHIFT",
-    "mutations", "row_multiset_sql", "compare_multisets",
-]
+SCRATCH_BQ = scratch_of(BIGQUERY, "scratch.orders", "scratch.lineitem")
+SCRATCH_SF = scratch_of(SNOWFLAKE, "SCRATCH_DB.PUBLIC.ORDERS", "SCRATCH_DB.PUBLIC.LINEITEM")
+SCRATCH_RS = scratch_of(REDSHIFT, "scratch_orders", "scratch_lineitem")
+WRITABLE = (DUCKDB, SCRATCH_BQ, SCRATCH_SF, SCRATCH_RS)
 
 
 def test_every_dialect_has_the_six_mutations():
-    for d in (DUCKDB, BIGQUERY, SNOWFLAKE, REDSHIFT):
+    for d in WRITABLE:
         stmts = mutations(d)
         assert len(stmts) == 6, d.name
         assert sum(s.startswith("UPDATE") for s in stmts) == 3, d.name
@@ -37,13 +40,41 @@ def test_every_dialect_has_the_six_mutations():
 
 def test_mutations_use_mod_not_percent():
     """`%` is not portable to every Redshift/T-SQL type; MOD() is."""
-    for d in (DUCKDB, BIGQUERY, SNOWFLAKE, REDSHIFT):
+    for d in WRITABLE:
         assert all("%" not in s for s in mutations(d)), d.name
 
 
-def test_snowflake_names_are_fully_qualified_and_uppercase():
-    stmts = mutations(SNOWFLAKE)
-    assert all("SNOWFLAKE_SAMPLE_DATA.TPCH_SF1." in s for s in stmts)
+@pytest.mark.parametrize("d", [BIGQUERY, SNOWFLAKE, REDSHIFT])
+def test_a_cloud_dialect_refuses_its_real_source(d):
+    """The defaults name the real or shared source. A bare call must not mutate it."""
+    with pytest.raises(ValueError, match="scratch"):
+        mutations(d)
+
+
+def test_a_read_only_share_is_refused_even_when_marked_writable():
+    shared = scratch_of(SNOWFLAKE, "SNOWFLAKE_SAMPLE_DATA.TPCH_SF1.ORDERS",
+                        "SNOWFLAKE_SAMPLE_DATA.TPCH_SF1.LINEITEM")
+    with pytest.raises(ValueError, match="read-only share"):
+        mutations(shared)
+
+
+def test_snowflake_scratch_tables_are_what_the_statements_name():
+    assert all("SCRATCH_DB.PUBLIC." in s for s in mutations(SCRATCH_SF))
+
+
+def test_bigquery_casts_to_string_not_varchar():
+    sql = row_multiset_sql(SCRATCH_BQ, "ds.t", [("ID", "STRING"), ("V", "FLOAT64")])
+    assert "AS STRING" in sql and "VARCHAR" not in sql
+
+
+def test_copy_statements_per_dialect():
+    rs = copy_statements("orders", "lineitem", SCRATCH_RS)
+    assert rs[0].startswith("DROP TABLE IF EXISTS") and "CREATE TABLE" in rs[1]
+    sf = copy_statements("SNOWFLAKE_SAMPLE_DATA.TPCH_SF1.ORDERS",
+                         "SNOWFLAKE_SAMPLE_DATA.TPCH_SF1.LINEITEM", SCRATCH_SF)
+    assert all(s.startswith("CREATE OR REPLACE TABLE SCRATCH_DB.PUBLIC.") for s in sf)
+    with pytest.raises(ValueError):
+        copy_statements("a", "b", SNOWFLAKE)
 
 
 def test_row_multiset_rounds_floats_and_casts_everything():

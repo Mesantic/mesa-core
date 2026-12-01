@@ -251,6 +251,10 @@ def _cte_spans(sql: str) -> list[tuple[int, int]]:
     Textual and paren-balanced, never raising: a parse failure here must not
     turn a security scan into a 500. Returns ``[]`` when there is no WITH.
     """
+    # Blank line comments (same length, so offsets still line up): a header that
+    # says "with discount" is not a WITH clause, and a paren in a comment would
+    # unbalance the scan.
+    sql = re.sub(r"--[^\n]*", lambda c: " " * len(c.group(0)), sql)
     m = re.search(r"(?is)\bwith\b", sql)
     if not m:
         return []

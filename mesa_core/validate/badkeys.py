@@ -29,7 +29,7 @@ engines accept.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 __all__ = [
     "Dialect",
@@ -38,6 +38,8 @@ __all__ = [
     "SNOWFLAKE",
     "REDSHIFT",
     "mutations",
+    "scratch_of",
+    "copy_statements",
     "row_multiset_sql",
     "compare_multisets",
 ]
@@ -59,14 +61,52 @@ class Dialect:
     round_expr: str = "ROUND({col}, 6)"
     #: Statement separator the client needs (BigQuery wants one per call).
     one_statement_per_call: bool = False
+    #: The text type CAST targets. BigQuery has STRING, not VARCHAR.
+    text_type: str = "VARCHAR"
+    #: True only when the table names are scratch copies. The cloud defaults name
+    #: the real or shared source, so a bare call refuses instead of mutating it.
+    writable: bool = False
 
 
-DUCKDB = Dialect("duckdb", "tpch_sf001.orders", "tpch_sf001.lineitem")
+DUCKDB = Dialect("duckdb", "tpch_sf001.orders", "tpch_sf001.lineitem",
+                 writable=True)
 BIGQUERY = Dialect("bigquery", "tpch.orders", "tpch.lineitem",
-                   one_statement_per_call=True)
+                   one_statement_per_call=True, text_type="STRING")
 SNOWFLAKE = Dialect("snowflake", "SNOWFLAKE_SAMPLE_DATA.TPCH_SF1.ORDERS",
                     "SNOWFLAKE_SAMPLE_DATA.TPCH_SF1.LINEITEM")
 REDSHIFT = Dialect("redshift", "orders", "lineitem")
+
+
+_SHARED_READ_ONLY = ("SNOWFLAKE_SAMPLE_DATA.",)
+
+
+def scratch_of(d: Dialect, orders: str, lineitem: str) -> Dialect:
+    """The same dialect pointed at scratch copies the caller owns."""
+    return replace(d, orders=orders, lineitem=lineitem, writable=True)
+
+
+def _check_writable(d: Dialect) -> None:
+    if not d.writable:
+        raise ValueError(
+            f"{d.name}: these table names are the real source, not a scratch "
+            f"copy. Call scratch_of(...) with tables you own; mutating a shared "
+            f"or seeded source corrupts every later run.")
+    for name in (d.orders, d.lineitem):
+        if name.upper().startswith(_SHARED_READ_ONLY):
+            raise ValueError(f"{name} is a read-only share; copy it first.")
+
+
+def copy_statements(src_orders: str, src_lineitem: str, dest: Dialect) -> list[str]:
+    """Copy the two source tables into the dest dialect's scratch tables."""
+    _check_writable(dest)
+    out: list[str] = []
+    for src, dst in ((src_orders, dest.orders), (src_lineitem, dest.lineitem)):
+        if dest.name == "redshift":  # no CREATE OR REPLACE TABLE
+            out.append(f"DROP TABLE IF EXISTS {dst}")
+            out.append(f"CREATE TABLE {dst} AS SELECT * FROM {src}")
+        else:
+            out.append(f"CREATE OR REPLACE TABLE {dst} AS SELECT * FROM {src}")
+    return out
 
 
 def mutations(d: Dialect) -> list[str]:
@@ -74,7 +114,9 @@ def mutations(d: Dialect) -> list[str]:
 
     Every one is idempotent enough to run twice: the modulo predicates select
     the same rows, and setting a key to NULL twice is the same as once.
+    Raises ValueError unless ``d`` names scratch tables (see ``scratch_of``).
     """
+    _check_writable(d)
     o, l = d.orders, d.lineitem
     return [
         f"UPDATE {o} SET o_custkey = NULL WHERE MOD(o_orderkey, 1500) = 0",
@@ -96,9 +138,9 @@ def row_multiset_sql(d: Dialect, table: str, columns: list[tuple[str, str]]) -> 
     parts = []
     for name, type_ in columns:
         if type_.upper() in ("DOUBLE", "FLOAT", "FLOAT64", "REAL", "FLOAT8"):
-            parts.append(f"CAST({d.round_expr.format(col=name)} AS VARCHAR)")
+            parts.append(f"CAST({d.round_expr.format(col=name)} AS {d.text_type})")
         else:
-            parts.append(f"CAST({name} AS VARCHAR)")
+            parts.append(f"CAST({name} AS {d.text_type})")
     return f"SELECT {', '.join(parts)} FROM {table}"
 
 
