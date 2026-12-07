@@ -266,3 +266,220 @@ is exactly the boundary that keeps mesa-core MIT and freely forkable. Adding
 connection or auth code here would pull in live-credential handling and break that
 boundary. If a future contributor reaches for a connector while working on
 mesa-core, the answer is: that code belongs in Mesantic, not here.
+
+---
+
+## 11. MESA-CORE immutable rules
+
+These rules define the structural contract of MESA itself. They're enforced in
+code (`mesa_core/validate/core_rules.py`), not configuration, so no migration or
+API call can remove them. They apply to both authoring paths:
+
+- **Guided authoring** (`POST /v1/metrics/guided`): the user provides an entity
+  name, metric name, and an expression. The API generates canonical SQL, so
+  CORE-001 through CORE-004 are structurally impossible — they're listed as
+  "bypassed by guided authoring" in the registry.
+- **Raw SQL authoring** (`POST /v1/metrics`): the user provides full
+  `definition_sql`. All rules are checked before saving. Any violation returns
+  HTTP 422 with the specific rule code.
+
+There's no override path for any of these.
+
+| Rule | Name | What it catches | Severity |
+|---|---|---|---|
+| MESA-CORE-001 | No raw warehouse paths | Three-part paths in FROM/JOIN (`raw_db.prod.orders`) | blocking |
+| MESA-CORE-002 | No SELECT * | Non-deterministic column lists break wide table assembly | blocking |
+| MESA-CORE-003 | Identity column required | Every metric must SELECT the entity's ID column as its first output | blocking |
+| MESA-CORE-004 | Single metric output column | One file = one metric = one owner; multiple output columns are ambiguous | blocking |
+| MESA-CORE-005 | No ID alias collision | An expression that aliases to `ID` produces a duplicate join key | blocking |
+| MESA-CORE-006 | Non-trivial expression | A bare column passthrough is not a metric — it has no owner and no business rule | blocking |
+| MESA-CORE-007 | No dynamic SQL | `EXECUTE IMMEDIATE`, `sp_executesql`, `IDENTIFIER(...)` defeat every static validator | blocking |
+| MESA-CORE-008 | Jinja allowlist | Only `{{ ref(...) }}`, `{{ source(...) }}`, and `{{ config(...) }}` — arbitrary Jinja variables inject SQL at compile time | blocking |
+| MESA-CORE-009 | Cross-entity anchor-only terminal FROM | When a metric reads a second entity, that entity lives only inside a WITH CTE | blocking |
+| MESA-CORE-010 | Cross-entity filter inside CTE | A filter in the terminal ON silently turns the LEFT JOIN into an INNER JOIN | blocking |
+| MESA-CORE-011 | No SystemIds path in output | A metric's output is exactly two columns: identity and value — a key in the output leaks an internal identifier into the wide layer | blocking |
+
+MESA-CORE-009 through MESA-CORE-011 correspond to the three V2 cross-entity rules
+documented in section 4 (entity isolation). They're the enforcement layer for the
+"carry the key, join where needed" pattern — the checks that make it a gate rather
+than guidance.
+
+---
+
+## 12. View Layer rules
+
+The View Layer (Tier 4) has its own set of immutable rules, enforced in the same
+`core_rules.py` file as the MESA-CORE rules. A View may only read from a WideTable
+— it's the consumer-facing tier, not a place to reach back into raw sources or
+define new metrics.
+
+| Rule | Name | What it catches | Severity |
+|---|---|---|---|
+| VIEW-CORE-001 | Views may only ref() a WideTable | Any `ref()` that doesn't end in `WideTable` — a View reading a raw entity, metric, or another view skips the wide layer and re-derives joins the wide already did | blocking |
+| VIEW-CORE-002 | No new metric definitions | Aggregate functions (`SUM`, `AVG`, `COUNT`, etc.) — new aggregations belong in the Metric Layer | blocking |
+| VIEW-CORE-003 | Entity ID aliased as `<EntityName>ID` | The ID must be surfaced as `CustomerID`, `PolicyID`, etc. for downstream BI joins to work | blocking |
+| VIEW-CORE-004 | No raw source references | `{{ source(...) }}` in a View bypasses the entire governance stack | blocking |
+
+The View Layer exists to filter, rename, and reshape what the WideTable already
+assembled. The moment a View reaches backward into raw data or defines a new
+aggregation, it's doing two tiers' worth of work — which breaks the DAG contract
+and makes lineage untrustworthy.
+
+---
+
+## 13. Raw Boundary checks (SPEC_117)
+
+These checks were added with the V2 raw entity migration. They enforce the
+carry-and-join pattern at the scorecard level, with severity calibrated to avoid
+false positives on legitimate shapes (global scalars, multi-hop metrics). The
+source of truth is `mesa_core/evaluate/raw_boundary.py`.
+
+### Metric checks (METRIC-*)
+
+| Check | What it detects | Severity |
+|---|---|---|
+| METRIC-001 | A second entity in the terminal FROM, or a filter in the terminal ON | warn |
+| METRIC-002 | A SystemIds path appears in the metric's two output columns | warn |
+| METRIC-003 | A terminal join key isn't declared in both entities' `SystemIds` | warn |
+| METRIC-004 | A single CTE reads 2+ non-anchor entities (multi-hop metric) | info — no grade cost |
+| METRIC-005 | A scalar CTE with no join key (global scalar via CROSS JOIN) | info — no grade cost |
+
+METRIC-004 and METRIC-005 are `info` specifically because those shapes are
+*correct*. AVG and COUNT DISTINCT don't roll up through an intermediate grain, so a
+multi-hop metric can't be split into one CTE per entity without changing the number.
+A global scalar ("latest order date in the dataset") has no key to join on, so
+CROSS JOIN is the right answer. The info line names it so a reviewer knows the
+shape was considered, not overlooked.
+
+### Raw entity checks (STRUCT-005 through STRUCT-012)
+
+| Check | What it detects | Severity |
+|---|---|---|
+| STRUCT-005 | A raw model `ref()`s or joins another entity's raw | warn |
+| STRUCT-006 | An entity has no metric and no view reading it | warn |
+| STRUCT-007 | A column appears in the SQL but isn't named in the sidecar | info |
+| STRUCT-008 | A raw model contains a hash that isn't its own ID | info (blocked by `mesa validate`) |
+| STRUCT-009 | The same system key is carried twice in the same raw entity | warn |
+| STRUCT-010 | A system key is wrapped in an extra STRUCT layer | warn |
+| STRUCT-011 | A raw uses INNER JOIN on a shared source, which can drop rows | warn |
+| STRUCT-012 | A foreign key appears as a component of the entity's own composite ID | info |
+
+STRUCT-008 is worth explaining: it reports `info` on the scorecard because a hash
+inside a nested array for a child-row ID is a legitimate pattern — scoring it as
+`warn` would punish correct work. But `mesa validate` still blocks it, because the
+verifier can't tell a child-row hash from a foreign-entity hash statically. The
+distinction is "the scorecard grades by effect; the gate blocks by presence."
+
+### Wide layer and View checks
+
+| Check | What it detects | Severity |
+|---|---|---|
+| WIDE-001 | A wide-layer file carries the SystemIds STRUCT more than once | warn |
+| WIDE-002 | A wide-layer file carries a foreign entity's hashed ID as a packed column | warn |
+| VIEW-001 | A View uses GROUP BY with no date filter (a full-scan aggregation) | warn |
+
+### Test checks
+
+| Check | What it detects | Severity |
+|---|---|---|
+| TEST-001 | A column declared in the yml sidecar doesn't exist in the model's SQL output | warn |
+
+TEST-001 catches stale sidecar declarations before they become build-time binder
+errors. A yml test on a column the raw no longer outputs fails at dbt run time with
+a confusing "column not found" message — TEST-001 surfaces it at `mesa evaluate`
+time, before anything is built.
+
+---
+
+## 14. Scorecard check reference
+
+Every check code maps to a Rulebook section. When `mesa evaluate` or `mesa validate`
+points you here with a check code, find it in this table.
+
+### STRUCTURE & DAG (STRUCT-001 to STRUCT-004)
+
+| Code | Check | Gate? | Section |
+|---|---|---|---|
+| STRUCT-001 | Broken `ref()` or undeclared `source()` | validate | §1 |
+| STRUCT-002 | Orphaned metric (entity doesn't exist) | validate | §1 |
+| STRUCT-003 | Tier crossing — View reads raw, metric reads wide | warn only | §1 |
+| STRUCT-004 | Declared source that nothing reads | warn only | §1 |
+
+### IDENTITY & GRAIN (IDENT-001 to IDENT-004)
+
+| Code | Check | Gate? | Section |
+|---|---|---|---|
+| IDENT-001 | Identity is a canonical hashed surrogate | validate | §2 |
+| IDENT-002 | Doctrine header declares a grain | warn only | §3 |
+| IDENT-003 | Grain-guard clean (no fan-out join or cross-row aggregate) | warn only | §3 |
+| IDENT-004 | Fanout / join-cost signal | n/a (requires live warehouse) | §3 |
+
+### METRIC GOVERNANCE (GOV-001 to GOV-005)
+
+| Code | Check | Gate? | Section |
+|---|---|---|---|
+| GOV-001 | One file = one metric (no bundled outputs) | validate | §5 |
+| GOV-002 | Every metric has an `-- Owner:` | warn only | §5 |
+| GOV-003 | Every metric has a `-- Contract:` | warn only | §5 |
+| GOV-004 | Metric name matches the naming convention table | warn only | §5 |
+| GOV-005 | ID column has `unique` + `not_null` tests in the sidecar | warn only | §3 |
+
+### ENRICHMENT & DOCS (ENRICH-001, DOC-001 to DOC-004)
+
+| Code | Check | Gate? | Section |
+|---|---|---|---|
+| ENRICH-001 | Entity carries ≥12 enrichment fields (warns below floor) | warn only | §6 |
+| DOC-001 | Doctrine header present and not a placeholder | warn only | §7 |
+| DOC-002 | Every metric has a description | warn only | §7 |
+| DOC-003 | ID column described in the sidecar | warn only | §7 |
+| DOC-004 | Entity reads at least one declared source | warn only | §7 |
+
+### SAFETY (MESA-SEC-001 to MESA-SEC-007)
+
+| Code | Check | Gate? | Section |
+|---|---|---|---|
+| MESA-SEC-001 | No hardcoded secrets | validate | §8 |
+| MESA-SEC-002 | No PII literals | warn only | §8 |
+| MESA-SEC-003 | No bare `CAST` — use `SAFE_CAST` / `TRY_CAST` | warn only | §8 |
+| MESA-SEC-004 | Division guarded with `NULLIF(..., 0)` | warn only | §8 |
+| MESA-SEC-005 | No `LEFT/RIGHT JOIN` to a `ref()` in the metric layer | validate | §8 |
+| MESA-SEC-006 | Text comparisons are case-folded | warn only | §8 |
+| MESA-SEC-007 | No `SELECT DISTINCT` as a dedup crutch | warn only | §8 |
+
+### RAW BOUNDARY — METRICS (METRIC-001 to METRIC-005)
+
+See §13 for the full descriptions.
+
+| Code | Check | Gate? |
+|---|---|---|
+| METRIC-001 | Second entity in terminal FROM, or filter in terminal ON | warn only |
+| METRIC-002 | SystemIds path in metric output columns | warn only |
+| METRIC-003 | Join key not declared in both entities' SystemIds | warn only |
+| METRIC-004 | Multi-entity CTE (multi-hop metric — allowed) | info, no grade cost |
+| METRIC-005 | Scalar CTE with no join key (global scalar — allowed) | info, no grade cost |
+
+### RAW BOUNDARY — STRUCT (STRUCT-005 to STRUCT-012)
+
+See §13 for the full descriptions.
+
+| Code | Check | Gate? |
+|---|---|---|
+| STRUCT-005 | Raw joins another entity's raw | warn only |
+| STRUCT-006 | Entity has no consumer | warn only |
+| STRUCT-007 | Column in SQL missing from sidecar | info, no grade cost |
+| STRUCT-008 | Hash that isn't the entity's own ID | info on scorecard; blocking in `mesa validate` |
+| STRUCT-009 | Duplicate system key | warn only |
+| STRUCT-010 | Wrapped system key | warn only |
+| STRUCT-011 | INNER JOIN on shared source | warn only |
+| STRUCT-012 | Foreign key as ID component | info, no grade cost |
+
+### RAW BOUNDARY — WIDE, VIEW & TESTS
+
+See §13 for the full descriptions.
+
+| Code | Check | Gate? |
+|---|---|---|
+| WIDE-001 | SystemIds STRUCT carried more than once in wide layer | warn only |
+| WIDE-002 | Foreign entity's hashed ID packed into the wide layer | warn only |
+| VIEW-001 | GROUP BY with no date filter (full-scan aggregation) | warn only |
+| TEST-001 | Sidecar declares a column the raw SQL doesn't output | warn only |
